@@ -21,7 +21,8 @@ The v3 subgraph is a separate deployment with its own schema. It follows the v3 
 | `pool.reserveAuctions`, `burnEpoch`, `ReserveAuction` | `pool.surplusAuctions`, with `quoteSurplusAuction` and `collateralSurplusAuction` pointing at the latest of each kind. A `SurplusAuction` is identified by its kick time. |
 | `ReserveAuctionKick`, `ReserveAuctionTake` | `SurplusAuctionKick`, `SurplusAuctionTake`, each with a `kind` |
 | `pool.liquidationAuctions`, `totalBondEscrowed`, `loan.inLiquidation`, `loan.liquidationAuction` | Gone. A loan that expires or falls under 1.05 collateralization is called in one step: `LoanCalled`, and `loan.call`. |
-| `Kick`, `Take`, `BucketTake`, `Settle`, `AuctionSettle`, `BondWithdrawn`, `LoanStamped`, `BucketBankruptcy` | Gone |
+| `Kick`, `Take`, `BucketTake`, `Settle`, `AuctionSettle`, `BondWithdrawn`, `LoanStamped` | Gone |
+| `BucketBankruptcy` | On current V3 pools this records forfeited live LP. Previously funded withdrawal claims remain payable. |
 | One `Loan` per borrower in a pool, removed when repaid | One per loan id, kept after it closes. Filter on `status`: `Active`, `DebtFree` or `Closed`. |
 | `loan.t0Np` | Gone. `loan.expiry` and `loan.bucket` decide when a loan can be called. |
 | `account.pools`, `kicks`, `takes`, `settles`, `reserveAuctions` | Gone. `account.lends`, `loans`, `positions` and `exitQueuePlaces` remain or are new. |
@@ -98,7 +99,9 @@ A lender's positions in every pool, with any place they hold on an exit queue:
 }
 ```
 
-The part of a place below the bucket's `queueHead` has been funded and can be claimed: `min(lpb, max(0, queueHead - queueStart))`.
+The amount of LP the queue has passed is `min(lpb, max(0, queueHead - queueStart))`. This can include LP given up for zero worth. For an exact current payout, read the pool’s `lenderExit` at the query block.
+
+For withdrawal history across both Sepolia factories, query both `markQuoteForWithdrawals` (November) and `markForWithdrawals` (December). Use the transaction receipt’s log index for ordering marks within a block. On December pools, `lender` owns the place and `marker` identifies the lender or approved delegate who opened it.
 
 The loans of a pool that still have debt, as a keeper needs them. A loan can be called once the block timestamp is past `expiry`, or while `collateralPledged * bucket.bucketPrice` is less than 1.05 times `t0debt * pool.inflator`:
 
