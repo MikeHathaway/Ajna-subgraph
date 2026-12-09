@@ -7,6 +7,7 @@ const { interfaceOf, loadAbi, plain } = require("./chain")
 const SOURCES = {
   factory: { abi: "ERC20PoolFactory" },
   pool: { abi: "ERC20Pool" },
+  legacyPool: { abi: "da4d2560/ERC20Pool" },
   manager: { abi: "PositionManager" }
 }
 for (const source of Object.values(SOURCES)) {
@@ -39,10 +40,19 @@ async function decodedEvents(chain, scenario) {
   return logs.map((entry) => {
     const address = entry.address.toLowerCase()
     const emitter = emitters[address]
-    const source = SOURCES[emitter.kind]
+    // Both factories emit PoolCreated before the new pool emits its first event.
+    if (emitter.kind === "pool" && emitter.deployment === undefined) {
+      throw new Error(`pool ${address} emitted a log before its factory's PoolCreated in the selected block range`)
+    }
+    const deployment = scenario.deployments[emitter.deployment]
+    const legacy = emitter.kind === "pool" && deployment.poolVersion !== "current"
+    const source = legacy ? SOURCES.legacyPool : SOURCES[emitter.kind]
     const event = source.events[entry.topics[0]]
     if (!event) throw new Error(`${address} emitted an event its ABI does not list, in block ${Number(entry.blockNumber)}`)
     const values = source.iface.parseLog(entry).args
+    if (emitter.kind === "factory" && event.name === "PoolCreated") {
+      emitters[values.pool_.toLowerCase()] = { kind: "pool", deployment: emitter.deployment }
+    }
     const args = {}
     event.inputs.forEach((input, i) => (args[input.name] = plain(values[i])))
     return {

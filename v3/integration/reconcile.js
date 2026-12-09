@@ -104,6 +104,7 @@ async function main() {
       headBlock: meta.block.number,
       startBlock: Math.min(...config.deployments.map((deployment) => deployment.factory.startBlock)),
       deployments: config.deployments.map((deployment) => ({
+        poolVersion: deployment.poolVersion,
         factory: { address: lower(deployment.factory.address) },
         positionManager: { address: lower(deployment.positionManager.address) },
         poolInfoUtils: lower(deployment.poolInfoUtils),

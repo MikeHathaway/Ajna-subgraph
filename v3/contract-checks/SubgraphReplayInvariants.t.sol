@@ -288,8 +288,8 @@ contract SubgraphReplayHandler is Test {
     }
 
     function doMark(address lender_, uint256 bucket_) public tick returns (bool ok_) {
-        (ok_, ) = _exec(lender_, abi.encodeCall(pool.markQuoteForWithdrawal, (bucket_)));
-        if (ok_) _note("MarkQuoteForWithdrawal");
+        (ok_, ) = _exec(lender_, abi.encodeCall(pool.markForWithdrawal, (lender_, bucket_)));
+        if (ok_) _note("MarkForWithdrawal");
     }
 
     function doAddCollateral(address lender_, uint256 bucket_, uint256 amount_) public tick returns (bool ok_) {

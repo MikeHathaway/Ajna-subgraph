@@ -160,7 +160,7 @@ async function main() {
     RemoveQuoteToken: { lenders: ["lender"], buckets: ["index"] },
     AddCollateral: { lenders: ["actor"], buckets: ["index"] },
     RemoveCollateral: { lenders: ["claimer"], buckets: ["index"] },
-    MarkQuoteForWithdrawal: { lenders: ["lender"], buckets: ["index"] },
+    MarkForWithdrawal: { lenders: ["lender"], buckets: ["index"] },
     TransferLP: { lenders: ["owner", "newOwner"], buckets: ["indexes"] }
   }
   const BUCKET_PARAMS = ["index", "from", "to", "bucketIndex", "fromBucketIndex", "toBucketIndex"]
@@ -239,8 +239,13 @@ async function main() {
       const deployment = scenario.deployments[pool.deployment]
       if (pools.has(address) || bucketsOnly.has(address)) {
         for (const index of pool.buckets) {
-          add("bucketInfo", deployment.poolInfoUtils, [address, index])
+          const bucketInfo = add("bucketInfo", deployment.poolInfoUtils, [address, index])
           add("bucketT0Debt", address, [index])
+          if (blockEvents.some((event) => event.address === address && event.name === "BucketBankruptcy" && event.args.index.toString() === index)) {
+            add("lenderExit", address, [index, "0x" + "00".repeat(20)])
+            add("poolBucketInfo", address, [index], bucketInfo)
+            add("bucketExchangeRate", address, [index], bucketInfo)
+          }
         }
       }
       if (!pools.has(address)) continue
