@@ -24,6 +24,9 @@ import {
   LenderState,
   PoolSnapshot,
   mockBucketInfo,
+  mockBucketInfoReverts,
+  mockPoolBucketBalances,
+  mockPoolBucketRateReverts,
   mockLender,
   mockLoanTerm,
   unmarkedLender
@@ -503,6 +506,51 @@ describe("PositionManager LP", () => {
     assert.fieldEquals("PositionLend", lendId, "lpb", "1.000000000000000001")
     // 1.5000000000000000015, without its nineteenth decimal
     assert.fieldEquals("PositionLend", lendId, "lpbValueInQuote", "1.500000000000000001")
+  })
+
+  test("uses the pool's current quote value when the bucket reader is unavailable", () => {
+    mint(manager(), POOL, TOKEN_ID, LENDER, 101)
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    mockPoolBucketBalances(POOL, INDEX, wad(100), wad(0), wad(200), wad(2))
+    mockPositionLp(INDEX, wad(10), 102)
+    handleMemorializePosition(createMemorializePositionEvent(manager(), 102, 0, LENDER, TOKEN_ID, [INDEX]))
+    const id = positionLendId(manager(), TOKEN_ID, INDEX)
+    assert.fieldEquals("PositionLend", id, "lpbValueInQuote", "20")
+    assert.fieldEquals("PositionLend", id, "quoteValueUpdatedAtBlockNumber", "102")
+
+    mockBucket(INDEX, wad(1000), wad(3))
+    handleMemorializePosition(createMemorializePositionEvent(manager(), 103, 0, LENDER, TOKEN_ID, [INDEX]))
+    assert.fieldEquals("PositionLend", id, "lpbValueInQuote", "30")
+
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    mockPoolBucketBalances(POOL, INDEX, wad(100), wad(2), wad(0), wad(4))
+    handleMemorializePosition(createMemorializePositionEvent(manager(), 104, 0, LENDER, TOKEN_ID, [INDEX]))
+    assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "updatedAtBlockNumber", "103")
+    assert.fieldEquals("PositionLend", id, "lpbValueInQuote", "40")
+    assert.fieldEquals("PositionLend", id, "quoteValueUpdatedAtBlockNumber", "104")
+  })
+
+  test("keeps the LP balance and dates the last quote value when both pricing routes fail", () => {
+    mint(manager(), POOL, TOKEN_ID, LENDER, 101)
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    mockPoolBucketBalances(POOL, INDEX, wad(100), wad(0), wad(200), wad(2))
+    mockPoolBucketRateReverts(POOL, INDEX)
+    mockPositionLp(INDEX, wad(10), 102)
+    handleMemorializePosition(createMemorializePositionEvent(manager(), 102, 0, LENDER, TOKEN_ID, [INDEX]))
+    const id = positionLendId(manager(), TOKEN_ID, INDEX)
+    assert.fieldEquals("PositionLend", id, "lpb", "10")
+    assert.fieldEquals("PositionLend", id, "lpbValueInQuote", "0")
+    assert.fieldEquals("PositionLend", id, "quoteValueUpdatedAtBlockNumber", "0")
+
+    mockBucket(INDEX, wad(1000), wad(3))
+    handleMemorializePosition(createMemorializePositionEvent(manager(), 103, 0, LENDER, TOKEN_ID, [INDEX]))
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    mockPositionLp(INDEX, wad(20), 104)
+    handleMemorializePosition(createMemorializePositionEvent(manager(), 104, 0, LENDER, TOKEN_ID, [INDEX]))
+    assert.fieldEquals("PositionLend", id, "lpb", "20")
+    assert.fieldEquals("PositionLend", id, "updatedAtBlockNumber", "104")
+    assert.fieldEquals("PositionLend", id, "lpbValueInQuote", "30")
+    assert.fieldEquals("PositionLend", id, "quoteValueUpdatedAtBlockNumber", "103")
   })
 
   test("values LP in a bucket that holds nothing at zero", () => {

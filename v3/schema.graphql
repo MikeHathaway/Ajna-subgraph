@@ -50,6 +50,9 @@ type Pool @entity(immutable: false) {
   createdAtTimestamp: BigInt!
   collateralToken: Token!
   quoteToken: Token!
+  # Immutable multipliers from native token units to WAD, fixed separately by each pool.
+  quoteTokenScale: BigInt!
+  collateralScale: BigInt!
   # actions performed on the pool; a call that emits several events is counted once
   txCount: BigInt!
 
@@ -114,6 +117,13 @@ type Pool @entity(immutable: false) {
   updatedAtTimestamp: BigInt!
 }
 
+# A bucket's LP generation. Exactly one epoch per bucket is active.
+type BucketEpoch @entity(immutable: false) {
+  id: Bytes!
+  bucket: Bucket!
+  active: Boolean!
+}
+
 type Bucket @entity(immutable: false) {
   id: Bytes!                 # $poolAddress + '#' + $bucketIndex
   pool: Pool!
@@ -127,6 +137,7 @@ type Bucket @entity(immutable: false) {
   # Debt drawn from the bucket, in t0 terms. Each loan borrows from one bucket, and a bucket's
   # lenders earn interest only on the debt drawn from it.
   t0debt: BigDecimal!
+  epoch: BucketEpoch!          # current LP generation
   lends: [Lend!]! @derivedFrom(field: "bucket")
   loans: [Loan!]! @derivedFrom(field: "bucket")
   positionLends: [PositionLend!]! @derivedFrom(field: "bucket")
@@ -143,18 +154,20 @@ type Bucket @entity(immutable: false) {
   escrowCollateral: BigDecimal!  # collateral escrowed for funded places, not yet claimed
   exitQueuePlaces: [ExitQueuePlace!]! @derivedFrom(field: "bucket")
 
+  balancesAtBlockNumber: BigInt! # deposit, collateral, LP and exchange rate, including direct reads on bankruptcy
   # Last successful full bucket read, or 0 before the first. The pool also supplies t0debt
   # during a reader failure and supplies deposit, collateral, lpb and exchangeRate on bankruptcy.
   updatedAtBlockNumber: BigInt!
   updatedAtTimestamp: BigInt!
 }
 
-# A lender's LP in one bucket. Removed when the lender has no LP left there.
+# A lender's last observed LP balance. Rows in a retired epoch represent forfeited LP, except marked exit claims.
 type Lend @entity(immutable: false) {
   id: Bytes!                    # $bucketId + '|' + $lender
   pool: Pool!
   poolAddress: String!
   bucket: Bucket!
+  epoch: BucketEpoch!           # LP generation when this holder was last read
   bucketIndex: Int!
   lender: Bytes!                # address of the lender
   account: Account!             # the same lender, as an Account
@@ -371,17 +384,19 @@ type Position @entity(immutable: false) {
   createdAtTimestamp: BigInt!
 }
 
-# The LP a position holds in one bucket. Removed when the position has no LP left there.
+# An NFT’s last observed LP in one bucket. For current LP, select rows in active epochs.
 type PositionLend @entity(immutable: false) {
   id: Bytes!                    # $positionId + '|' + $bucketIndex
   position: Position!
   pool: Pool!
   bucket: Bucket!
+  epoch: BucketEpoch!           # LP generation when this holder was last read
   bucketIndex: Int!
   lpb: BigDecimal!              # LP the position holds in the bucket
-  # lpb at the bucket's exchange rate when the PositionLend was last refreshed. The bucket is
-  # refreshed more often: multiply lpb by its exchangeRate for a current value.
+  # Value of the NFT's LP at the last successful valuation, rounded down to a quote WAD.
   lpbValueInQuote: BigDecimal!
+  # Zero until the reader or the pool supplies a value. LP balance and deposit time update independently.
+  quoteValueUpdatedAtBlockNumber: BigInt!
   depositTime: BigInt!          # deposit time the manager records for the position's LP in the bucket
   updatedAtBlockNumber: BigInt!
   updatedAtTimestamp: BigInt!

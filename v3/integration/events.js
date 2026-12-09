@@ -18,6 +18,26 @@ for (const source of Object.values(SOURCES)) {
   }
 }
 
+// Select factories already deployed at the indexed block. An unused factory returns an empty pool list.
+async function networkScenario(chain, config, headBlock) {
+  const deployments = config.deployments
+    .filter((entry) => entry.factory.startBlock <= headBlock)
+    .map((entry) => ({
+      poolVersion: entry.poolVersion,
+      factory: { address: entry.factory.address.toLowerCase(), startBlock: entry.factory.startBlock },
+      positionManager: { address: entry.positionManager.address.toLowerCase() },
+      poolInfoUtils: entry.poolInfoUtils.toLowerCase(),
+      poolInfoUtilsMulticall: entry.poolInfoUtilsMulticall.toLowerCase()
+    }))
+  const pools = {}
+  for (const deployment of deployments) {
+    const [deployed] = await chain.call({ address: deployment.factory.address, iface: SOURCES.factory.iface }, "getDeployedPoolsList", [], headBlock)
+    for (const pool of deployed) pools[pool.toLowerCase()] = pool.toLowerCase()
+  }
+  const startBlock = Math.min(headBlock + 1, ...deployments.map((entry) => entry.factory.startBlock))
+  return { deployments, pools, headBlock, startBlock }
+}
+
 // Each event as { kind, address, deployment, name, inputs, args, block, logIndex, transactionHash }.
 // kind is "factory", "pool" or "manager"; deployment is the index of a factory's or manager's
 // deployment; args maps each parameter name to its value: a BigInt, a string, a boolean or an array.
@@ -69,4 +89,4 @@ async function decodedEvents(chain, scenario) {
   })
 }
 
-module.exports = { decodedEvents }
+module.exports = { decodedEvents, networkScenario }

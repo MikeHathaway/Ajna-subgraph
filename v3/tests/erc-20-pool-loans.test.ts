@@ -16,7 +16,8 @@ import { getPoolDelegateId } from "../src/utils/pool/borrower-delegates"
 import { getBucketId } from "../src/utils/pool/bucket"
 import { getLoanEntityId, loanBorrower, loanCounter } from "../src/utils/pool/loan"
 import { THIRTY_DAYS, blockTimestamp, eventEntityId, loanId, testAddress, wad, wadOf } from "./utils/common"
-import { createPool } from "./utils/erc-20-pool-factory-utils"
+import { handlePoolCreated } from "../src/mappings/erc-20-pool-factory"
+import { createPool, createPoolCreatedEvent } from "./utils/erc-20-pool-factory-utils"
 import {
   createDrawDebtEvent,
   createImproveLoanEvent,
@@ -35,7 +36,8 @@ import {
   mockLoan,
   mockPoolSnapshot,
   mockPoolSnapshotReverts,
-  mockPoolT0Debt
+  mockPoolT0Debt,
+  mockStoredInflator
 } from "./utils/mock-contract-calls"
 
 // These tests run against whichever config `yarn configure` last rendered, using its first
@@ -207,6 +209,7 @@ describe("ERC20Pool loan events", () => {
   test("opens a loan when the pool cannot be read, taking the inflator at draw from the loan", () => {
     // the pool's inflator is still the 1 read when the pool was created
     mockPoolSnapshotReverts(deployment().poolInfoUtilsMulticall, POOL)
+    mockStoredInflator(POOL, wadOf("1.02"), blockTimestamp(101))
     mockPoolT0Debt(POOL, wad(1000))
     mockBucketDebt(INDEX, wad(1000), wad(0))
     const loan = liveLoan(wad(1000), wad(20), wadOf("52.5"), INDEX, 101)
@@ -219,6 +222,7 @@ describe("ERC20Pool loan events", () => {
     assert.fieldEquals("Loan", id, "status", "Active")
     assert.fieldEquals("Loan", id, "t0debt", "1000")
     assert.fieldEquals("Loan", id, "inflatorAtDraw", "1.02")
+    assert.fieldEquals("Loan", id, "thresholdPrice", "53.55")
     assert.fieldEquals("Pool", POOL.toHexString(), "inflator", "1")
     assert.fieldEquals("Pool", POOL.toHexString(), "updatedAtBlockNumber", "100")
     // t0 debt is read from the pool itself, so it still matches the loans
@@ -227,6 +231,20 @@ describe("ERC20Pool loan events", () => {
     assert.fieldEquals("Pool", POOL.toHexString(), "loansCount", "1")
     assert.fieldEquals("Pool", POOL.toHexString(), "pledgedCollateral", "20")
     assert.fieldEquals("Bucket", bucketId(INDEX), "t0debt", "1000")
+  })
+
+  test("prices a loan when its pool has never had a reader snapshot", () => {
+    clearStore()
+    mockPoolSnapshotReverts(deployment().poolInfoUtilsMulticall, POOL)
+    mockPoolT0Debt(POOL, wad(0))
+    handlePoolCreated(createPoolCreatedEvent(deployment().factory, POOL, COLLATERAL, QUOTE, CREATED_AT, 0))
+    mockPoolT0Debt(POOL, wad(1000))
+    mockStoredInflator(POOL, wad(1), blockTimestamp(101))
+    mockBucketDebt(INDEX, wad(1000), wad(0))
+    mockLoan(POOL, LOAN_1, BORROWER, liveLoan(wad(1000), wad(20), wadOf("52.5"), INDEX, 101))
+    handleDrawDebt(createDrawDebtEvent(POOL, 101, 0, BORROWER, LOAN_1, INDEX, wad(1000), wad(20)))
+    assert.fieldEquals("Pool", POOL.toHexString(), "updatedAtBlockNumber", "0")
+    assert.fieldEquals("Loan", loanEntityId(POOL, LOAN_1), "thresholdPrice", "52.5")
   })
 
   test("DrawDebt with nothing borrowed pledges collateral to the existing loan", () => {

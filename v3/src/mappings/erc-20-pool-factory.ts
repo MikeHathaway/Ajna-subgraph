@@ -1,6 +1,7 @@
 import { log } from "@graphprotocol/graph-ts"
 
 import { PoolCreated as PoolCreatedEvent } from "../../generated/ERC20PoolFactory/ERC20PoolFactory"
+import { ERC20Pool as PoolContract } from "../../generated/ERC20PoolFactory/ERC20Pool"
 import { PoolCreated } from "../../generated/schema"
 import { ERC20Pool, ERC20PoolLegacy } from "../../generated/templates"
 
@@ -24,15 +25,18 @@ export function handlePoolCreated(event: PoolCreatedEvent): void {
   factory.poolCount = factory.poolCount.plus(ONE_BI)
   factory.save()
 
-  // the factory does not deploy a pool whose collateral and quote are the same token
-  const collateralToken = loadOrCreateToken(event.params.collateral_, event.params.pool_, false)
+  // Each pool fixes its own scales, even when a token reports different decimals to a later factory.
+  const contract = PoolContract.bind(event.params.pool_)
+  const pool = createPool(event.params.pool_)
+  pool.collateralScale = contract.collateralScale()
+  pool.quoteTokenScale = contract.quoteTokenScale()
+  const collateralToken = loadOrCreateToken(event.params.collateral_, pool.collateralScale)
   collateralToken.poolCount = collateralToken.poolCount.plus(ONE_BI)
   collateralToken.save()
-  const quoteToken = loadOrCreateToken(event.params.quote_, event.params.pool_, true)
+  const quoteToken = loadOrCreateToken(event.params.quote_, pool.quoteTokenScale)
   quoteToken.poolCount = quoteToken.poolCount.plus(ONE_BI)
   quoteToken.save()
 
-  const pool = createPool(event.params.pool_)
   pool.factory = factory.id
   pool.loanTerm = factory.loanTerm
   pool.createdAtBlockNumber = event.block.number

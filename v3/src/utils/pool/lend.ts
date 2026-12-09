@@ -121,6 +121,7 @@ export function updateLend(pool: Pool, bucket: Bucket, lender: Address, block: e
     lend.account = lender
     ensureAccount(lender)
   }
+  lend.epoch = bucket.epoch
   lend.lpb = wadToDecimal(lp)
   lend.lpbValueInQuote = wadToDecimal(position.liveWorth.plus(position.fundedWorth))
   lend.marked = position.marked

@@ -80,7 +80,8 @@ export function loadLoan(pool: Pool, loanId: Bytes): Loan {
 export function refreshLoan(pool: Pool, loan: Loan, block: ethereum.Block): void {
   if (loan.updatedAtBlockNumber.equals(block.number)) return
 
-  const details = ERC20Pool.bind(Address.fromBytes(pool.id)).loanDetails(loan.loanId)
+  const contract = ERC20Pool.bind(Address.fromBytes(pool.id))
+  const details = contract.loanDetails(loan.loanId)
   const t0Debt = details.value1
   const collateral = details.value2
 
@@ -94,7 +95,13 @@ export function refreshLoan(pool: Pool, loan: Loan, block: ethereum.Block): void
   loan.t0debt = wadToDecimal(t0Debt)
   loan.collateralPledged = wadToDecimal(collateral)
   loan.t0Tp = wadToDecimal(details.value3)
-  loan.thresholdPrice = loan.t0Tp.times(pool.inflator)
+  // Every loan action checkpoints interest, including the decision to keep the
+  // stored inflator if accrual failed. The pool exposes that value without a reader.
+  let inflator = pool.inflator
+  if (!details.value3.isZero() && !pool.updatedAtBlockNumber.equals(block.number)) {
+    inflator = wadToDecimal(contract.inflatorInfo().value0)
+  }
+  loan.thresholdPrice = loan.t0Tp.times(inflator)
   if (status != LOAN_CLOSED) {
     // neither changes during a loan's life
     loan.expiry = details.value5

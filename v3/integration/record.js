@@ -72,6 +72,7 @@ read("lenderPosition", "PoolInfoUtils", "lenderPosition")
 read("lenderExit", "ERC20Pool", "lenderExit")
 read("poolBucketInfo", "ERC20Pool", "bucketInfo")
 read("bucketExchangeRate", "ERC20Pool", "bucketExchangeRate")
+read("inflatorInfo", "ERC20Pool", "inflatorInfo")
 read("loanDetails", "ERC20Pool", "loanDetails")
 read("getPositionInfo", "PositionManager", "getPositionInfo")
 
@@ -241,8 +242,10 @@ async function main() {
         for (const index of pool.buckets) {
           const bucketInfo = add("bucketInfo", deployment.poolInfoUtils, [address, index])
           add("bucketT0Debt", address, [index])
-          if (blockEvents.some((event) => event.address === address && event.name === "BucketBankruptcy" && event.args.index.toString() === index)) {
-            add("lenderExit", address, [index, "0x" + "00".repeat(20)])
+          const bankrupt = blockEvents.some((event) =>
+            event.address === address && event.name === "BucketBankruptcy" && event.args.index.toString() === index)
+          if (bankrupt) add("lenderExit", address, [index, "0x" + "00".repeat(20)])
+          if (bucketsOnly.has(address) || bankrupt) {
             add("poolBucketInfo", address, [index], bucketInfo)
             add("bucketExchangeRate", address, [index], bucketInfo)
           }
@@ -253,8 +256,12 @@ async function main() {
       add("collateralScale", address, [])
       add("quoteTokenScale", address, [])
       add("totalT0Debt", address, [])
-      add("poolDetailsMulticall", deployment.poolInfoUtilsMulticall, [address])
-      add("poolBalanceDetails", deployment.poolInfoUtilsMulticall, [address])
+      const details = add("poolDetailsMulticall", deployment.poolInfoUtilsMulticall, [address])
+      const balances = add("poolBalanceDetails", deployment.poolInfoUtilsMulticall, [address])
+      if (pool.loans.size > 0) {
+        add("inflatorInfo", address, [], details)
+        add("inflatorInfo", address, [], balances)
+      }
       for (const { index, lender } of pool.lends.values()) {
         add("lenderInfo", address, [index, lender])
         const position = add("lenderPosition", deployment.poolInfoUtils, [address, index, lender])

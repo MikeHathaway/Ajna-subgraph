@@ -154,13 +154,28 @@ async function main() {
   await send(lenderA, pool(P3), "addQuoteToken", [wad(1000), I2, NO_EXPIRY])
   await fund(lenderB, quote, 1_000_000, P3)
   await send(lenderB, pool(P3), "addQuoteToken", [wad(400), I2, NO_EXPIRY])
+  // Leave a loan and NFT with their last observation in a block without readers.
+  // Reconciliation must be able to price both using just the pool and manager.
+  d7.manager = await chain.deploy(deployer, built.manager, [d7.factory.address], libraries)
+  const manager7 = { address: d7.manager.address, iface: MANAGER }
+  const positions = {}
+  await fund(other, quote, 1000, P3)
+  await send(other, pool(P3), "addQuoteToken", [wad(300), I3, NO_EXPIRY])
+  positions.beforeReaders = (await send(other, manager7, "mint", [P3, other])).returned[0]
+  await send(other, pool(P3), "increaseLPAllowance", [manager7.address, [I3], [MAX]])
+  await send(other, manager7, "memorializePositions", [P3, positions.beforeReaders, [I3]])
+  await fund(other, coll, 1000, P3)
+  await chain.advance(30 * MINUTES)
+  const draw = async (from, borrower, poolAddress, amount, index, pledge, closing = "0x" + "00".repeat(32)) => {
+    const { returned } = await send(from, pool(poolAddress), "drawDebt", [borrower, amount, index, pledge, closing])
+    return returned[1]
+  }
+  const loans = {}
+  loans.beforeReaders = await draw(other, other, P3, wad(100), I2, await collateralFor(wad(100), I2, wad(2), 18))
   const unreadableBlock = await chain.blockNumber()
   d7.info = await chain.deploy(deployer, built.info, [], libraries)
   d7.multicall = await chain.deploy(deployer, built.multicall, [d7.info.address])
-  d7.manager = await chain.deploy(deployer, built.manager, [d7.factory.address], libraries)
-
   const manager30 = { address: d30.manager.address, iface: MANAGER }
-  const manager7 = { address: d7.manager.address, iface: MANAGER }
 
   /****************************/
   /*** P1: lenders and loans ***/
@@ -197,11 +212,6 @@ async function main() {
     await fund(borrower, coll, 1_000_000, P1)
     await fund(borrower, quote, 1_000_000, P1)
   }
-  const draw = async (from, borrower, poolAddress, amount, index, pledge, closing = "0x" + "00".repeat(32)) => {
-    const { returned } = await send(from, pool(poolAddress), "drawDebt", [borrower, amount, index, pledge, closing])
-    return returned[1]
-  }
-  const loans = {}
   // roomy: half as much collateral again as the pool requires
   loans.roomy = await draw(borrowerA, borrowerA, P1, wad(6000), I2, await collateralFor(wad(6000), I2, wad("1.5"), 18))
   // tight: only just collateralized
@@ -279,7 +289,6 @@ async function main() {
   /*****************/
 
   log("positions")
-  const positions = {}
   // The owner lets the manager take their LP in four buckets. They hold none in the last.
   await send(positionOwner, pool(P1), "increaseLPAllowance", [manager30.address, [I1, I3, I4, I2], [MAX, MAX, MAX, MAX]])
   await send(positionOwner, pool(P1), "approveLPTransferors", [[manager30.address]])

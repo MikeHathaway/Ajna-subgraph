@@ -1,6 +1,6 @@
 import { Address, BigInt, Bytes, ethereum, log } from "@graphprotocol/graph-ts"
 
-import { Bucket, Pool } from "../../../generated/schema"
+import { Bucket, BucketEpoch, Pool } from "../../../generated/schema"
 import { ERC20Pool } from "../../../generated/templates/ERC20Pool/ERC20Pool"
 import { PoolInfoUtils } from "../../../generated/templates/ERC20Pool/PoolInfoUtils"
 
@@ -10,6 +10,22 @@ import { poolDeployment } from "../deployments"
 
 export function getBucketId(poolId: Bytes, index: i32): Bytes {
   return poolId.concat(Bytes.fromUTF8("#" + index.toString()))
+}
+
+function openEpoch(bucket: Bucket, blockNumber: BigInt): void {
+  const epoch = new BucketEpoch(bucket.id.concat(Bytes.fromUTF8("|" + blockNumber.toString())))
+  epoch.bucket = bucket.id
+  epoch.active = true
+  epoch.save()
+  bucket.epoch = epoch.id
+}
+
+// Retire the entire generation with one write, regardless of how many lenders or NFTs owned LP.
+export function startBankruptcyEpoch(bucket: Bucket, blockNumber: BigInt): void {
+  const previous = BucketEpoch.load(bucket.epoch)!
+  previous.active = false
+  previous.save()
+  openEpoch(bucket, blockNumber)
 }
 
 // Creates the bucket if needed, refreshes the fields that are read from chain and saves it. Like
@@ -31,6 +47,8 @@ export function updateBucket(pool: Pool, index: i32, block: ethereum.Block): Buc
     bucket.pool = pool.id
     bucket.poolAddress = pool.id.toHexString()
     bucket.bucketIndex = index
+    openEpoch(bucket, ZERO_BI)
+    bucket.balancesAtBlockNumber = ZERO_BI
     bucket.bucketPrice = ZERO_BD
     bucket.deposit = ZERO_BD
     bucket.collateral = ZERO_BD
@@ -72,6 +90,7 @@ export function updateBucket(pool: Pool, index: i32, block: ethereum.Block): Buc
   bucket.collateral = wadToDecimal(bucketInfo.getCollateral_())
   bucket.lpb = wadToDecimal(bucketInfo.getBucketLP_())
   bucket.exchangeRate = wadToDecimal(bucketInfo.getExchangeRate_())
+  bucket.balancesAtBlockNumber = block.number
   bucket.updatedAtBlockNumber = block.number
   bucket.updatedAtTimestamp = block.timestamp
   bucket.save()

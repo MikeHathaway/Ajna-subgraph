@@ -25,7 +25,6 @@ import {
   RepayDebt,
   SetBorrowerDelegates,
   SetExitDelegates,
-  Token,
   TransferLP,
   UpdateInterestRate
 } from "../../generated/schema"
@@ -66,9 +65,9 @@ import { MarkQuoteForWithdrawal as MarkQuoteForWithdrawalEvent } from "../../gen
 
 import { incrementAccountTxCount } from "../utils/account"
 import { ONE_BI } from "../utils/constants"
-import { bigIntArrayToIntArray, decimalToWad, eventId, tokenAmountToDecimal, wadToDecimal } from "../utils/convert"
+import { bigIntArrayToIntArray, decimalToWad, eventId, wadToDecimal } from "../utils/convert"
 import { getPoolDelegateId, setBorrowerDelegates } from "../utils/pool/borrower-delegates"
-import { updateBucket } from "../utils/pool/bucket"
+import { startBankruptcyEpoch, updateBucket } from "../utils/pool/bucket"
 import {
   claimCollateralFromExitQueue,
   claimQuoteFromExitQueue,
@@ -290,9 +289,10 @@ export function handleMarkForWithdrawal(event: MarkForWithdrawalEvent): void {
 export function handleSetExitDelegates(event: SetExitDelegatesEvent): void {
   const pool = loadPool(event.address)
   recordLPManagement(pool, event.params.lender)
+  const addresses = event.params.delegates
   const delegates: Bytes[] = []
-  for (let i = 0; i < event.params.delegates.length; i++) {
-    const address = event.params.delegates[i]
+  for (let i = 0; i < addresses.length; i++) {
+    const address = addresses[i]
     delegates.push(address)
     const id = getPoolDelegateId(pool.id, event.params.lender, address)
     if (event.params.approved) {
@@ -324,6 +324,7 @@ export function handleBucketBankruptcy(event: BucketBankruptcyEvent): void {
   pool.save()
   const index = event.params.index.toI32()
   const bucket = updateBucket(pool, index, event.block)
+  startBankruptcyEpoch(bucket, event.block.number)
   bucket.bankruptcyTime = event.block.timestamp
   const contract = ERC20Pool.bind(event.address)
   // Keep a successful end-of-block read. If the external reader is unavailable,
@@ -335,6 +336,7 @@ export function handleBucketBankruptcy(event: BucketBankruptcyEvent): void {
     bucket.collateral = wadToDecimal(balances.value1)
     bucket.deposit = wadToDecimal(balances.value2)
     bucket.exchangeRate = wadToDecimal(contract.bucketExchangeRate(event.params.index))
+    bucket.balancesAtBlockNumber = event.block.number
   }
   // Bankruptcy may precede the mark that extended the tail. The pool prevents new LP in
   // this bucket for the rest of this timestamp, so its end-of-block queue bounds are exact.
@@ -342,23 +344,6 @@ export function handleBucketBankruptcy(event: BucketBankruptcyEvent): void {
   bucket.queueHead = wadToDecimal(queue.getQueueHead_())
   bucket.queueTail = wadToDecimal(queue.getQueueTail_())
   bucket.save()
-
-  const lends = bucket.lends.load()
-  for (let i = 0; i < lends.length; i++) {
-    const lend = lends[i]
-    // A preceding event in this block already read the final balance, including later claims.
-    if (lend.updatedAtBlockNumber.equals(event.block.number)) continue
-    if (lend.marked) {
-      updateLend(pool, bucket, Address.fromBytes(lend.lender), event.block)
-    } else {
-      store.remove("Lend", lend.id.toHexString())
-    }
-  }
-  const positions = bucket.positionLends.load()
-  for (let i = 0; i < positions.length; i++) {
-    const lend = positions[i]
-    if (!lend.updatedAtBlockNumber.equals(event.block.number)) store.remove("PositionLend", lend.id.toHexString())
-  }
 
   const bankruptcy = new BucketBankruptcy(eventId(event))
   bankruptcy.pool = pool.id
@@ -811,8 +796,9 @@ export function handleTakeCollateralSurplus(event: TakeCollateralSurplusEvent): 
 // refreshed.
 export function handleFlashloan(event: FlashloanEvent): void {
   const pool = loadPool(event.address)
-  const token = Token.load(event.params.token)
-  if (token == null) {
+  const token = event.params.token
+  const isQuote = token.equals(pool.quoteToken)
+  if (!isQuote && !token.equals(pool.collateralToken)) {
     // a pool only lends its own quote and collateral tokens, which were stored when it was created
     log.critical("handleFlashloan: pool {} lent token {}, which is not one of its tokens", [
       pool.id.toHexString(),
@@ -821,9 +807,10 @@ export function handleFlashloan(event: FlashloanEvent): void {
     return
   }
 
-  // unlike other pool events, the amount is in the token's own decimals
-  const amount = tokenAmountToDecimal(event.params.amount, token.decimals)
-  if (token.id.equals(pool.quoteToken)) {
+  // Flashloan emits native units. The scale belongs to this pool instance.
+  const scale = isQuote ? pool.quoteTokenScale : pool.collateralScale
+  const amount = wadToDecimal(event.params.amount.times(scale))
+  if (isQuote) {
     pool.quoteTokenFlashloaned = pool.quoteTokenFlashloaned.plus(amount)
   } else {
     pool.collateralFlashloaned = pool.collateralFlashloaned.plus(amount)
@@ -833,7 +820,7 @@ export function handleFlashloan(event: FlashloanEvent): void {
 
   const flashloan = new Flashloan(eventId(event))
   flashloan.pool = pool.id
-  flashloan.token = token.id
+  flashloan.token = token
   flashloan.borrower = event.params.receiver
   flashloan.amount = amount
 

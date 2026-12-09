@@ -1,9 +1,10 @@
 import { Address, BigDecimal, BigInt, Bytes, ethereum, log, store } from "@graphprotocol/graph-ts"
 
 import { PositionManager as PositionManagerContract } from "../../generated/PositionManager/PositionManager"
+import { ERC20Pool } from "../../generated/templates/ERC20Pool/ERC20Pool"
 import { Bucket, Pool, Position, PositionLend, PositionManager } from "../../generated/schema"
 
-import { ZERO_BD, ZERO_BI } from "./constants"
+import { ONE_WAD_BI, ZERO_BD, ZERO_BI } from "./constants"
 import { decimalToWad, wadToDecimal } from "./convert"
 import { deploymentForPositionManager } from "./deployments"
 import { updateBucket } from "./pool/bucket"
@@ -54,9 +55,22 @@ export function loadPosition(positionManager: Address, tokenId: BigInt): Positio
 // What an amount of LP in a bucket is worth in quote at the bucket's exchange rate, rounded down to
 // 1e-18. LP in a bucket that holds neither quote nor collateral is worth nothing, though the pool
 // reports an exchange rate of 1 for such a bucket.
-function lpValueInQuote(lpb: BigDecimal, bucket: Bucket): BigDecimal {
-  if (bucket.deposit.equals(ZERO_BD) && bucket.collateral.equals(ZERO_BD)) return ZERO_BD
-  return wadToDecimal(decimalToWad(lpb.times(bucket.exchangeRate)))
+function lpValueInQuote(lp: BigInt, bucket: Bucket, block: ethereum.Block): BigDecimal | null {
+  let rate: BigInt
+  if (bucket.updatedAtBlockNumber.equals(block.number)) {
+    if (bucket.deposit.equals(ZERO_BD) && bucket.collateral.equals(ZERO_BD)) return ZERO_BD
+    rate = decimalToWad(bucket.exchangeRate)
+  } else {
+    const pool = ERC20Pool.bind(Address.fromBytes(bucket.pool))
+    const index = BigInt.fromI32(bucket.bucketIndex)
+    const balances = pool.try_bucketInfo(index)
+    if (balances.reverted) return null
+    if (balances.value.value1.isZero() && balances.value.value2.isZero()) return ZERO_BD
+    const exchangeRate = pool.try_bucketExchangeRate(index)
+    if (exchangeRate.reverted) return null
+    rate = exchangeRate.value
+  }
+  return wadToDecimal(lp.times(rate).div(ONE_WAD_BI))
 }
 
 // Sets the position's PositionLend in a bucket to what the manager holds for it there, removing
@@ -89,9 +103,16 @@ export function updatePositionLend(position: Position, pool: Pool, index: i32, b
     lend.pool = pool.id
     lend.bucket = bucket.id
     lend.bucketIndex = index
+    lend.lpbValueInQuote = ZERO_BD
+    lend.quoteValueUpdatedAtBlockNumber = ZERO_BI
   }
+  lend.epoch = bucket.epoch
   lend.lpb = wadToDecimal(lp)
-  lend.lpbValueInQuote = lpValueInQuote(lend.lpb, bucket)
+  const value = lpValueInQuote(lp, bucket, block)
+  if (value !== null) {
+    lend.lpbValueInQuote = value
+    lend.quoteValueUpdatedAtBlockNumber = block.number
+  }
   lend.depositTime = info.value1
   lend.updatedAtBlockNumber = block.number
   lend.updatedAtTimestamp = block.timestamp
