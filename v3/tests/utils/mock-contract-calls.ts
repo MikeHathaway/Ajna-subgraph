@@ -156,6 +156,11 @@ export function mockPoolT0Debt(pool: Address, t0debt: BigInt): void {
   createMockedFunction(pool, "totalT0Debt", "totalT0Debt():(uint256)").returns([uintValue(t0debt)])
 }
 
+export function mockStoredInflator(pool: Address, inflator: BigInt, updatedAt: BigInt): void {
+  createMockedFunction(pool, "inflatorInfo", "inflatorInfo():(uint256,uint256)")
+    .returns([uintValue(inflator), uintValue(updatedAt)])
+}
+
 // the readers' interest projection reverting, as it can after a pool's own accrual has failed
 export function mockPoolSnapshotReverts(multicall: Address, pool: Address): void {
   createMockedFunction(multicall, "poolDetailsMulticall", POOL_DETAILS_SIGNATURE)
@@ -226,13 +231,23 @@ export class PoolLenderState {
 const LENDER_INFO_SIGNATURE = "lenderInfo(uint256,address):(uint256,uint256)"
 const LENDER_EXIT_SIGNATURE = "lenderExit(uint256,address):(bool,uint256,uint256,uint256,uint256,uint256,uint256)"
 
-export function mockEmptyBucketBalances(pool: Address, index: i32): void {
+export function mockPoolBucketBalances(pool: Address, index: i32, lp: BigInt, collateral: BigInt, deposit: BigInt, rate: BigInt): void {
   createMockedFunction(pool, "bucketInfo", "bucketInfo(uint256):(uint256,uint256,uint256)")
     .withArgs([indexValue(index)])
-    .returns([uintValue(ZERO_BI), uintValue(ZERO_BI), uintValue(ZERO_BI)])
+    .returns([uintValue(lp), uintValue(collateral), uintValue(deposit)])
   createMockedFunction(pool, "bucketExchangeRate", "bucketExchangeRate(uint256):(uint256)")
     .withArgs([indexValue(index)])
-    .returns([uintValue(ONE_WAD_BI)])
+    .returns([uintValue(rate)])
+}
+
+export function mockPoolBucketRateReverts(pool: Address, index: i32): void {
+  createMockedFunction(pool, "bucketExchangeRate", "bucketExchangeRate(uint256):(uint256)")
+    .withArgs([indexValue(index)])
+    .reverts()
+}
+
+export function mockEmptyBucketBalances(pool: Address, index: i32): void {
+  mockPoolBucketBalances(pool, index, ZERO_BI, ZERO_BI, ZERO_BI, ONE_WAD_BI)
 }
 
 export function mockBankruptQueueBounds(pool: Address, index: i32, tail: BigInt): void {
@@ -279,12 +294,7 @@ export function mockLenderReverts(
       uintValue(ZERO_BI),
       uintValue(ZERO_BI)
     ])
-  createMockedFunction(pool, "bucketInfo", "bucketInfo(uint256):(uint256,uint256,uint256)")
-    .withArgs([indexValue(index)])
-    .returns([uintValue(state.bucketLp), uintValue(state.bucketCollateral), uintValue(state.bucketDeposit)])
-  createMockedFunction(pool, "bucketExchangeRate", "bucketExchangeRate(uint256):(uint256)")
-    .withArgs([indexValue(index)])
-    .returns([uintValue(state.exchangeRate)])
+  mockPoolBucketBalances(pool, index, state.bucketLp, state.bucketCollateral, state.bucketDeposit, state.exchangeRate)
 }
 
 // Neither PoolInfoUtils nor the pool's lenderExit answering for a lender: only the stored LP and

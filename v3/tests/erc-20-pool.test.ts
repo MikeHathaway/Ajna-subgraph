@@ -1056,6 +1056,40 @@ describe("ERC20Pool pool events", () => {
     assert.fieldEquals("Pool", pool.toHexString(), "quoteTokenFlashloaned", "3")
   })
 
+  test("Flashloan uses the issuing pool's scale for tokens previously indexed in the same role", () => {
+    const sharedQuote = testAddress(0x7100)
+    const firstQuotePool = testAddress(0x1100)
+    createPool(deployment(), firstQuotePool, testAddress(0x7101), sharedQuote, new PoolSnapshot(), CREATED_AT + 1)
+    // Both tokens already appear in their respective roles at 18 decimals in the first factory.
+    const deployments = allDeployments()
+    const other = deployments[deployments.length - 1]
+    const pool = testAddress(0x1101)
+    mockLoanTerm(other.factory, THIRTY_DAYS)
+    mockPoolScales(pool, 8, 6)
+    mockPoolSnapshot(other.poolInfoUtilsMulticall, pool, new PoolSnapshot())
+    handlePoolCreated(createPoolCreatedEvent(other.factory, pool, COLLATERAL, sharedQuote, CREATED_AT + 2, 0))
+
+    const receiver = testAddress(0x9003)
+    const first = createFlashloanEvent(firstQuotePool, 103, 0, receiver, sharedQuote, wad(1))
+    const quote = createFlashloanEvent(pool, 103, 1, receiver, sharedQuote, BigInt.fromI32(2500000))
+    const collateral = createFlashloanEvent(pool, 103, 2, receiver, COLLATERAL, BigInt.fromI32(75000000))
+    handleFlashloan(first)
+    handleFlashloan(quote)
+    handleFlashloan(collateral)
+    assert.fieldEquals("Token", COLLATERAL.toHexString(), "decimals", "18")
+    assert.fieldEquals("Token", sharedQuote.toHexString(), "decimals", "18")
+    assert.fieldEquals("Token", sharedQuote.toHexString(), "txCount", "3")
+    assert.fieldEquals("Pool", pool.toHexString(), "quoteTokenScale", "1000000000000")
+    assert.fieldEquals("Pool", pool.toHexString(), "collateralScale", "10000000000")
+    assert.fieldEquals("Flashloan", eventEntityId(first), "amount", "1")
+    assert.fieldEquals("Flashloan", eventEntityId(quote), "amount", "2.5")
+    assert.fieldEquals("Flashloan", eventEntityId(collateral), "amount", "0.75")
+    assert.fieldEquals("Pool", firstQuotePool.toHexString(), "quoteTokenFlashloaned", "1")
+    assert.fieldEquals("Pool", pool.toHexString(), "quoteTokenFlashloaned", "2.5")
+    assert.fieldEquals("Pool", pool.toHexString(), "collateralFlashloaned", "0.75")
+    assert.fieldEquals("Pool", pool.toHexString(), "txCount", "2")
+  })
+
   test("UpdateInterestRate records the change and refreshes the pool", () => {
     const snapshot = new PoolSnapshot()
     snapshot.borrowRate = BigInt.fromString("55000000000000000") // 0.055

@@ -49,9 +49,10 @@ Each Ajna V3 factory has a fixed loan term and its own PositionManager. Several 
   "network": "sepolia",
   "deployments": [
     {
-      "description": "30-day loan term",
-      "factory": { "address": "0x...", "startBlock": 12197818 },
-      "positionManager": { "address": "0x...", "startBlock": 12197821 },
+      "description": "December 30-day loan term",
+      "poolVersion": "current",
+      "factory": { "address": "0x...", "startBlock": 12290072 },
+      "positionManager": { "address": "0x...", "startBlock": 12290076 },
       "poolInfoUtils": "0x...",
       "poolInfoUtilsMulticall": "0x..."
     }
@@ -91,6 +92,8 @@ Some values are added up from events instead, because the contract changes them 
 
 ### Precision
 
+Each pool records its immutable `quoteTokenScale` and `collateralScale`. Multiplying a raw token amount by its pool scale yields its WAD amount. Flashloan amounts and pool balances use the scale of the emitting pool.
+
 `BigDecimal` keeps 34 significant digits, which is exact for any amount below 1e16 whole units. Where the subgraph itself must tell when an amount reaches zero, it also stores the contract's exact integer (1e18 per unit) in a field ending in `Wad` and does its arithmetic on that: `ExitQueuePlace.lpbWad` and `queueStartWad`, and `LPAllowance.amountWad`. Totals added up from events in `BigDecimal`, such as a bucket's escrow, can be off in the last digit only when amounts exceed that size.
 
 ### When a reader cannot be read
@@ -98,10 +101,11 @@ Some values are added up from events instead, because the contract changes them 
 Pools, buckets and lends are read through the `PoolInfoUtils` contracts. A read can fail in two cases: after the pool emits `InterestUpdateFailure`, when the readers' interest projection can revert for that pool, and in a block before the reader was deployed. The event is always recorded, and no handler stops, because the subgraph could not get past that block.
 
 - **Pool.** Keeps its last state, and its `updatedAtBlockNumber` does not advance. Two things still move: `t0debt`, which is read from the pool itself, and the borrow and lend rates when an `UpdateInterestRate` arrives.
-- **Bucket.** The pool supplies `t0debt` directly. During bankruptcy it also supplies the bucket’s LP, collateral, deposit, exchange rate and queue bounds if its reader is unavailable. The timestamp still identifies the last full reader snapshot. A bucket that did not exist yet is created with a zero price, deposit, collateral, LP and exchange rate, and an `updatedAtBlockNumber` of 0, because the event's entity points at it.
+- **Bucket.** The pool supplies `t0debt` directly. During bankruptcy it also supplies the bucket’s LP, collateral, deposit, exchange rate and queue bounds if its reader is unavailable. `updatedAtBlockNumber` identifies the last full reader snapshot. `balancesAtBlockNumber` identifies the block supplying the LP, deposit, collateral and exchange rate. A bucket that did not exist yet is created with a zero price, deposit, collateral, LP and exchange rate, and an `updatedAtBlockNumber` of 0, because the event's entity points at it.
 - **Lend.** Still follows the pool. Its LP and deposit time are stored values of the pool itself, and where the reader cannot say how much of the LP the exit queue has funded and what the rest is worth, the pool's own getters do. A lender whose only event came before the reader was deployed therefore has a `Lend`. The one difference is in `lpbValueInQuote`, which then values live LP at the exchange rate the pool reports and can be above the reader's figure in its last digits.
 
-A pool and a bucket catch up at the next event that names them. Loans and positions are read from the pool and the PositionManager themselves, and are not affected.
+- **Loan.** Loan details come from the pool. Loan actions checkpoint interest, so a failed pool snapshot can use the pool’s stored inflator for `thresholdPrice`.
+- **PositionLend.** NFT balances and deposit times come from the PositionManager. If the bucket reader fails, the pool supplies the bucket balances and exchange rate. If valuation also fails there, the row keeps the last quote value and its block in `quoteValueUpdatedAtBlockNumber`. A zero valuation block means the NFT’s LP has never been priced.
 
 ### Tokens
 
@@ -130,7 +134,7 @@ On current pools, `markForWithdrawal(lender, index)` puts the lender's entire bu
 
 - **Places.** An `ExitQueuePlace` is the lender's place on the queue, from `queueStart` to `queueStart + lpb`, measured in LP. It has the same id as the lender's `Lend`, and is removed when its last LP is claimed.
 - **Funding.** Quote or collateral that reaches the bucket funds the front of the queue. Each `ExitQueueFunded` moves the bucket's `queueHead` forward and adds what paid for the LP to `escrowQuote` or `escrowCollateral`. The funded LP leaves the bucket's `lpb`, but the lender still holds it until they claim. An event with `isGiveUp` set escrowed nothing: LP worth less than one quote token unit was dropped from the queue for no payment.
-- **Bankruptcy.** When a bucket has no deposit, collateral or debt left, `BucketBankruptcy` records the live LP forfeited. The queue head advances to the tail. Previously funded claims keep their escrow value and an unfunded suffix given up in bankruptcy pays zero.
+- **Bankruptcy.** When a bucket has no deposit, collateral or debt left, `BucketBankruptcy` records the live LP forfeited. The queue head advances to the tail. Previously funded claims keep their escrow value and an unfunded suffix given up in bankruptcy pays zero. Bankruptcy retires the active `BucketEpoch` and opens a new one in constant work. The next event for a holder replaces or removes its last snapshot. To list current lenders, filter `Lend` by `or: [{ epoch_: { active: true } }, { marked: true }]`. For NFTs, filter `PositionLend` by `epoch_: { active: true }`. A marked row from a retired epoch has no live LP. Its `ExitQueuePlace` tracks the remaining claim, and the pool's `lenderExit` gives its current worth.
 - **Terminal quote remainder.** `ExitRemainderToSurplus` records quote moving from the bucket’s deposit into pool surplus after terminal funding. This amount never enters exit escrow.
 - **How much of a place is funded.** `ExitQueueFunded` does not name the lenders it funds, so a `Lend` is not refreshed by it and its `liveLpb` and `fundedValueInQuote` can be out of date. The amount of LP the queue has passed, including any zero-worth segment, is `min(lpb, max(0, queueHead - queueStart))`.
 - **Claims.** A marked lender's `RemoveQuoteToken` or `RemoveCollateral` is a claim from escrow and has `isExitClaim` set. It redeems LP from the front of the place and can pay either token. `amount` can be zero, when the claim only clears funded LP too small to pay out.
@@ -160,8 +164,8 @@ A PositionManager issues NFTs that hold LP for their owners. Each pool factory h
 - **Memorialize, redeem, move.** `MemorializePosition` moves all of the owner's LP in the buckets named into the position. `RedeemPosition` returns all of the position's LP in the buckets named to the owner. `MoveLiquidity` moves the position's quote from one bucket to another.
   - A memorialize lists every bucket passed to the call. A bucket where the owner held no LP is listed too, and changes nothing.
   - A move takes only quote that is not lent out, so it can leave LP in the bucket it moves from.
-- **How LP is read.** None of these events says how much LP the position holds afterwards. Each `PositionLend` an event names is read from the manager, at most once per block, and removed when the position has no LP left in the bucket.
-- **Value.** `lpbValueInQuote` is `lpb` times the bucket's `exchangeRate` when the `PositionLend` was last refreshed, rounded down, and zero if the bucket held neither quote nor collateral. The bucket is refreshed more often than the `PositionLend`, so multiply `lpb` by `bucket.exchangeRate` for a newer value.
+- **How LP is read.** None of these events says how much LP the position holds afterwards. Each `PositionLend` an event names is read from the manager, at most once per block, and removed when that read returns zero LP.
+- **Value.** `lpbValueInQuote` is `lpb` times the bucket's `exchangeRate` at `quoteValueUpdatedAtBlockNumber`, rounded down, and zero if the bucket held neither quote nor collateral. The bucket is refreshed more often than the `PositionLend`, so multiply `lpb` by `bucket.exchangeRate` for a newer value.
 - **Owner.** `Position.owner` follows the NFT's transfers. A mint and a burn emit an ERC721 `Transfer` as well; they are recorded as `Mint` and `Burn`, and a `Transfer` entity is always a transfer from one holder to another.
 - **Burn.** A burned position is removed. The events about it stay, and name it by `positionManager` and `tokenId`. `Burn.lender` is the address that burned it, which can be an address approved for it, and `Burn.owner` is its owner.
 - **Approvals.** `Approval` and `ApprovalForAll` are recorded as events only. Who may manage a position now is not stored, because a transfer or a burn clears a position's approved address without an event: read `getApproved` and `isApprovedForAll` from the manager.
@@ -171,7 +175,7 @@ The pool emits its own events in the same calls, with the manager as the lender 
 
 ### Retention
 
-A `Lend` is removed when the lender has no LP left in the bucket, and an `ExitQueuePlace` when its last LP is claimed. A `BorrowerDelegate`, `ExitDelegate`, `LPAllowance` or `LPTransferor` is removed when it is revoked or used up. A `PositionLend` is removed when the position has no LP left in the bucket, and a `Position` when its NFT is burned. Pools, buckets, loans and surplus auctions are kept: a closed loan stays, with the bucket and expiry it had.
+A lender refresh removes its `Lend` when the pool reports zero LP, and an `ExitQueuePlace` when its last LP is claimed. A `BorrowerDelegate`, `ExitDelegate`, `LPAllowance` or `LPTransferor` is removed when it is revoked or used up. A position refresh removes its `PositionLend` when the manager reports zero LP, and a `Position` when its NFT is burned. Pools, buckets, loans and surplus auctions are kept: a closed loan stays, with the bucket and expiry it had.
 
 ### Differences from the v2 schema
 
@@ -183,7 +187,7 @@ The v2 subgraph's Ajna token, grant fund and burn wrapper entities are not part 
 | `Pool` | Adds `factory`, `loanTerm`, `debt`, `rateAtTarget`, `utilization`, `escrowedQuote`, `availableQuote`, `lenderCollateral`, the six surplus fields, `interestUpdateFailures` and `updatedAt*`. `t0debt` now holds t0 debt (v2 stored the debt there). `loansCount` counts loans with debt. `reserveAuctions` is replaced by `surplusAuctions`, `quoteSurplusAuction` and `collateralSurplusAuction`. Prices (`hpb`, `htp`, `lup`), fees, reserves, burn epoch, bonds, liquidations, `totalInterestEarned`, `maxBorrower`, `minDebtAmount`, `actualUtilization`, `targetUtilization`, `poolType` and the ERC721 fields are gone. |
 | `Pool.txCount`, `Token.txCount`, `Account.txCount` | Count actions. `UpdateInterestRate`, `InterestUpdateFailure`, `LoanClosed`, `ImproveLoan`, `BucketBankruptcy`, `ExitRemainderToSurplus` and `ExitQueueFunded` are emitted as part of another action and are not counted. An account's count covers its actions as a lender, kicker or taker, and every action on its loans and positions, including a call, a move or a burn by someone else, but not a position's transfers and approvals. A lender's actions include setting LP allowances and transferors. `TransferLP` counts for the pool but for no account: the event names the two lenders, not the caller. Position events do not add to a pool's or a token's count: the pool's own events in the same call do. |
 | `Token` | `pools` is split into the derived `poolsAsCollateral` and `poolsAsQuote`. `tokenType` and `totalSupply` are gone. `decimals` comes from the pool and is always 0 to 18; `name` and `symbol` are cut to 128 characters: see [Tokens](#tokens). |
-| `Bucket` | `lends` and `positionLends` are derived. Adds `t0debt`, `loans`, `bankruptcyTime`, `queueHead`, `queueTail`, `escrowQuote`, `escrowCollateral`, `exitQueuePlaces` and `updatedAt*`. `deposit`, `collateral` and `lpb` exclude what the exit queue has moved to escrow. |
+| `Bucket` | `lends` and `positionLends` are derived. Adds `t0debt`, `loans`, `epoch`, `bankruptcyTime`, `balancesAtBlockNumber`, `queueHead`, `queueTail`, `escrowQuote`, `escrowCollateral`, `exitQueuePlaces` and `updatedAt*`. `deposit`, `collateral` and `lpb` exclude what the exit queue has moved to escrow. |
 | `Lend` | Adds `account`, `marked`, `liveLpb`, `fundedValueInQuote` and `updatedAt*`. `lpbValueInQuote` includes LP the exit queue has funded. |
 | `ExitQueuePlace` | New. |
 | `Loan` | One per loan id, no longer one per borrower, and kept after it closes. The id is the pool address, `|`, and the loan id. Adds `loanId`, `counter`, `account`, `bucket`, `bucketIndex`, `status`, `t0Tp`, `inflatorAtDraw`, `expiry`, `movedFrom`, `movedTo`, `call` and the created, closed and updated blocks. `inLiquidation`, `liquidationAuction`, `t0Np` and `tokenIdsPledged` are gone. |
@@ -207,7 +211,7 @@ The v2 subgraph's Ajna token, grant fund and burn wrapper entities are not part 
 | `SurplusAuctionKick`, `SurplusAuctionTake` | Replace `ReserveAuctionKick` and `ReserveAuctionTake`. Their ids are the transaction hash and log index, so several in one transaction no longer collide. The kicker and taker come from the event, not from the transaction's sender. |
 | `PositionManager` | New, one per manager, with its `factory` and `positionCount`. v2 kept a `Token` for its single manager. |
 | `Position` | The id is the manager's address, `|`, and the token id; v2 used the token id alone. Adds `positionManager`, `account` and the created block. `lends` is derived and replaces the `indexes` array. `token` and `tokenURI` are gone. |
-| `PositionLend` | The id is the position's id, `|`, and the bucket index. Adds `position`, `pool` and `updatedAt*`. `tokenId` is gone: use `position`. `lpbValueInQuote` is worked out from the bucket's exchange rate, not read from the pool. |
+| `PositionLend` | The id is the position's id, `|`, and the bucket index. Adds `position`, `pool`, `updatedAt*` and `quoteValueUpdatedAtBlockNumber`. `tokenId` is gone: use `position`. `lpbValueInQuote` is worked out from the bucket's exchange rate, not read from the pool. |
 | `Mint`, `Burn`, `MemorializePosition`, `RedeemPosition`, `MoveLiquidity`, `Approval`, `ApprovalForAll` | Add `positionManager`. `Burn` and `Approval` add `pool`, and `Burn` adds `owner`. `MoveLiquidity` adds `from`, `to`, `lpRedeemedFrom` and `lpAwardedTo`. `MemorializePosition.indexes` includes buckets where nothing was memorialized. |
 | `Transfer` | Adds `positionManager`. `token` is gone. Only transfers between holders are stored: v2 also stored the transfer of a mint and of a burn. |
 
@@ -294,7 +298,7 @@ The unit tests mock every contract read with values written by hand. Three thing
 
 ### A local chain
 
-`./scripts/local-chain.sh start <ajna-v3 checkout>` starts an anvil node, deploys the contracts from the checkout's build output and runs `integration/scenario.js`, which drives them through every event the subgraph handles. The checkout must be at the commit in `abis/ajna-v3.lock.json`. The master replay contains 255 events. At block 222, 560 final-state checks and 338 checks at entity refresh blocks agreed with graph-node. The scenario includes:
+`./scripts/local-chain.sh start <ajna-v3 checkout>` starts an anvil node, deploys the contracts from the checkout's build output and runs `integration/scenario.js`, which drives them through every event the subgraph handles. The checkout must be at the commit in `abis/ajna-v3.lock.json`. The master replay contains 264 events and includes a loan and an NFT position opened before their reader contracts were deployed. The verifier checks their valuations at their recorded blocks. The scenario includes:
 
 - two factories with different loan terms, each with its own PositionManager, and the same token pair under both
 - tokens of 6, 8 and 18 decimals
@@ -378,7 +382,6 @@ export CHAIN_RPC=http://192.168.5.2:8545
 
 ## Known issues
 
-- Bucket bankruptcy refreshes affected lenders and clears forfeited NFT positions. Its indexing cost scales with the number of positions in that bucket.
 - A token can slow indexing down, though not stop it. Every event of its pool has the readers call it, and a call can be made to use all the gas graph-node allows a read. A node that gives up on such a call with a timeout, where geth reports it out of gas, would stall the subgraph: graph-node takes a timeout for a failure to reach the node, and asks again.
 - A `TransferLP` that names thousands of buckets and moves LP costs several reads for each bucket. A call that names thousands of LP transferors, borrower delegates or allowance indexes costs a store lookup for each. Each is bounded by the gas its transaction pays for.
 - On Linux, `yarn test` runs on x64 Ubuntu 22 and 24 only. graph-cli downloads the Matchstick binary built for Ubuntu 22 on both, and has none for other distributions or for arm64. CI runs it on Ubuntu 22.04; Ubuntu 24 has not been tried.

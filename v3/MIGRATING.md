@@ -31,7 +31,7 @@ The v3 subgraph is a separate deployment with its own schema. It follows the v3 
 | Withdrawing from a bucket whose quote is lent out | New: the exit queue. `ExitQueuePlace`, the bucket's `queueHead`, `queueTail`, `escrowQuote` and `escrowCollateral`, and `isExitClaim` on `RemoveQuoteToken` and `RemoveCollateral`. |
 | `lup` on `AddQuoteToken`, `MoveQuoteToken`, `RemoveQuoteToken`, `DrawDebt`, `RepayDebt` | Gone |
 | `token.name`, `token.symbol` | Cut to 128 characters. `unknown` when the token gives neither. |
-| `token.decimals` | What the token reported when its first pool was deployed, always 0 to 18. `token.totalSupply` and `token.tokenType` are gone. |
+| `token.decimals` | What the token reported when its first pool was deployed, always 0 to 18. Use the pool’s `quoteTokenScale` or `collateralScale` to convert raw units for that pool. `token.totalSupply` and `token.tokenType` are gone. |
 | ERC721 pools, the grant fund, the AJNA token, the burn wrapper | Not in this subgraph |
 
 ## Queries
@@ -81,7 +81,8 @@ A lender's positions in every pool, with any place they hold on an exit queue:
 ```graphql
 {
   account(id: "0x70997970c51812dc3a010c7d01b50e0d17dc79c8") {
-    lends {
+    lends(where: { or: [{ epoch_: { active: true } }, { marked: true }] }) {
+      epoch { active }
       pool { id }
       bucketIndex
       lpb
@@ -98,6 +99,8 @@ A lender's positions in every pool, with any place they hold on an exit queue:
   }
 }
 ```
+
+A bankruptcy retires the bucket's epoch. Unmarked lender rows and NFT rows from retired epochs are historical snapshots of forfeited LP. A later deposit replaces the holder's snapshot under the same ID. A marked row from a retired epoch has zero live LP and retains its exit place until claim. Its valuation fields date to its last holder refresh.
 
 The amount of LP the queue has passed is `min(lpb, max(0, queueHead - queueStart))`. This can include LP given up for zero worth. For an exact current payout, read the pool’s `lenderExit` at the query block.
 
@@ -167,9 +170,10 @@ The NFT positions an address owns, with the LP each holds:
     tokenId
     positionManager { id }
     pool { id }
-    lends {
+    lends(where: { epoch_: { active: true } }) {
       bucketIndex
       lpb
+      quoteValueUpdatedAtBlockNumber
       lpbValueInQuote
       depositTime
     }
@@ -184,7 +188,7 @@ One position by its token id. The PositionManager's address is needed too:
   positions(where: { positionManager: "0x0b306bf915c4d645ff596e518faf3f9669b97016", tokenId: "1" }) {
     owner
     pool { id }
-    lends { bucketIndex lpb }
+    lends(where: { epoch_: { active: true } }) { bucketIndex lpb }
   }
 }
 ```

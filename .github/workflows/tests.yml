@@ -59,6 +59,9 @@ jobs:
           npm install -g yarn
           yarn --frozen-lockfile
 
+      - name: Test reconciliation
+        run: node --test integration/*.test.js
+
       - name: Check ABIs against their recorded commit
         run: yarn abis:check
 

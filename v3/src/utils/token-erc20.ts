@@ -3,7 +3,6 @@ import { Address, BigInt } from "@graphprotocol/graph-ts"
 import { ERC20 } from "../../generated/ERC20PoolFactory/ERC20"
 import { ERC20Bytes32 } from "../../generated/ERC20PoolFactory/ERC20Bytes32"
 import { Pool, Token } from "../../generated/schema"
-import { ERC20Pool } from "../../generated/templates/ERC20Pool/ERC20Pool"
 
 import { ONE_BI, TEN_BI, ZERO_BI } from "./constants"
 
@@ -64,26 +63,18 @@ export function decimalsOfScale(scale: BigInt): i32 {
   return decimals
 }
 
-// The token is not asked for its decimals. It was asked once, by the factory, and the pool works
-// with that answer for good; a token asked again can say something else, including a number too
-// large to convert. The pool's scale is a constant of its deployment and its read cannot revert.
-function getTokenDecimals(poolAddress: Address, isQuoteToken: boolean): i32 {
-  const pool = ERC20Pool.bind(poolAddress)
-  return decimalsOfScale(isQuoteToken ? pool.quoteTokenScale() : pool.collateralScale())
-}
-
 // The token of a pool that has just been deployed, created from that pool if this is the first
 // pool to use it. A token that reported different decimals to two factories' calls keeps those of
 // its first pool.
 //
 // Only callable from the pool factory data source, the one whose manifest entry lists the token ABIs.
-export function loadOrCreateToken(tokenAddress: Address, poolAddress: Address, isQuoteToken: boolean): Token {
+export function loadOrCreateToken(tokenAddress: Address, poolScale: BigInt): Token {
   let token = Token.load(tokenAddress)
   if (token == null) {
     token = new Token(tokenAddress)
     token.name = getTokenName(tokenAddress)
     token.symbol = getTokenSymbol(tokenAddress)
-    token.decimals = getTokenDecimals(poolAddress, isQuoteToken)
+    token.decimals = decimalsOfScale(poolScale)
     token.poolCount = ZERO_BI
     token.txCount = ZERO_BI
   }

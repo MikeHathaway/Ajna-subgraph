@@ -1,5 +1,5 @@
 import { afterEach, assert, beforeEach, clearStore, describe, test } from "matchstick-as/assembly/index"
-import { Address, BigInt } from "@graphprotocol/graph-ts"
+import { Address, BigInt, Bytes } from "@graphprotocol/graph-ts"
 
 import {
   handleAddCollateral,
@@ -17,6 +17,7 @@ import {
   handleRepayDebt,
   handleSetExitDelegates
 } from "../src/mappings/erc-20-pool"
+import { getPositionId, getPositionLendId } from "../src/utils/position"
 import { handleMemorializePosition, handleMint } from "../src/mappings/position-manager"
 import { getPoolDelegateId } from "../src/utils/pool/borrower-delegates"
 import { createMemorializePositionEvent, createMintEvent, mockPositionInfo } from "./utils/position-manager-utils"
@@ -157,7 +158,7 @@ describe("ERC20Pool exit queue", () => {
     assert.fieldEquals("Account", LENDER.toHexString(), "txCount", "4")
   })
 
-  test("bankruptcy removes unmarked lender and NFT balances while funded claims survive", () => {
+  test("bankruptcy retires lender and NFT snapshots and preserves funded exit claims", () => {
     deposit1000()
     const manager = deployment().positionManager
     handleMint(createMintEvent(manager, 101, 1, OTHER_LENDER, POOL, 7))
@@ -179,10 +180,16 @@ describe("ERC20Pool exit queue", () => {
     assert.fieldEquals("Bucket", bucketId(), "bankruptcyTime", blockTimestamp(103).toString())
     assert.fieldEquals("Bucket", bucketId(), "queueHead", "1000")
     assert.fieldEquals("Bucket", bucketId(), "escrowQuote", "100")
-    assert.notInStore("Lend", lendId(OTHER_LENDER))
-    assert.entityCount("PositionLend", 0)
-    assert.fieldEquals("Lend", lendId(LENDER), "liveLpb", "0")
-    assert.fieldEquals("Lend", lendId(LENDER), "fundedValueInQuote", "100")
+    const previous = getBucketId(POOL, INDEX).concat(Bytes.fromUTF8("|0")).toHexString()
+    const current = getBucketId(POOL, INDEX).concat(Bytes.fromUTF8("|103")).toHexString()
+    assert.fieldEquals("Bucket", bucketId(), "epoch", current)
+    assert.fieldEquals("BucketEpoch", previous, "active", "false")
+    assert.fieldEquals("BucketEpoch", current, "active", "true")
+    assert.fieldEquals("Lend", lendId(OTHER_LENDER), "epoch", previous)
+    const nft = getPositionLendId(getPositionId(manager, BigInt.fromI32(7)), INDEX)
+    assert.fieldEquals("PositionLend", nft.toHexString(), "epoch", previous)
+    assert.fieldEquals("Lend", lendId(LENDER), "marked", "true")
+    assert.fieldEquals("Lend", lendId(LENDER), "epoch", previous)
     assert.fieldEquals("ExitQueuePlace", lendId(LENDER), "lpb", "1000")
     mockLenderState(LENDER, unmarkedLender(wad(0), wad(0), blockTimestamp(101)))
     const claim = createRemoveQuoteTokenEvent(POOL, 104, 0, LENDER, INDEX, wad(100), wad(1000))
@@ -190,6 +197,36 @@ describe("ERC20Pool exit queue", () => {
     assert.fieldEquals("RemoveQuoteToken", eventEntityId(claim), "isExitClaim", "true")
     assert.fieldEquals("Bucket", bucketId(), "escrowQuote", "0")
     assert.notInStore("ExitQueuePlace", lendId(LENDER))
+  })
+
+  test("bankruptcy switches epochs for a populated bucket and redeposit refreshes only its lender", () => {
+    const holders = 256
+    mockPool(wad(holders), wad(0))
+    mockBucket(wad(holders), wad(holders), wad(0), wad(0))
+    for (let i = 0; i < holders; i++) {
+      const lender = testAddress(0x9000 + i)
+      mockLenderState(lender, unmarkedLender(wad(1), wad(1), blockTimestamp(101)))
+      handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 101, i, lender, INDEX, wad(1), wad(1)))
+    }
+    mockPool(wad(0), wad(0))
+    mockBucket(wad(0), wad(0), wad(0), wad(0))
+    mockBankruptQueueBounds(POOL, INDEX, wad(0))
+    handleBucketBankruptcy(createBucketBankruptcyEvent(POOL, 102, 0, INDEX, wad(holders)))
+    assert.entityCount("Lend", holders)
+    assert.entityCount("BucketEpoch", 2)
+    const previous = getBucketId(POOL, INDEX).concat(Bytes.fromUTF8("|0")).toHexString()
+    const current = getBucketId(POOL, INDEX).concat(Bytes.fromUTF8("|102")).toHexString()
+    assert.fieldEquals("BucketEpoch", previous, "active", "false")
+    assert.fieldEquals("BucketEpoch", current, "active", "true")
+    const lender = testAddress(0x9000)
+    mockPool(wad(7), wad(0))
+    mockBucket(wad(7), wad(7), wad(0), wad(0))
+    mockLenderState(lender, unmarkedLender(wad(7), wad(7), blockTimestamp(103)))
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 103, 0, lender, INDEX, wad(7), wad(7)))
+    assert.fieldEquals("Lend", lendId(lender), "epoch", current)
+    assert.fieldEquals("Lend", lendId(lender), "lpb", "7")
+    assert.fieldEquals("Lend", lendId(testAddress(0x9001)), "epoch", previous)
+    assert.fieldEquals("Lend", lendId(testAddress(0x9001)), "updatedAtBlockNumber", "101")
   })
 
   test("bankruptcy before the mark log includes the new place in the head and classifies a later same-block claim", () => {
@@ -226,6 +263,7 @@ describe("ERC20Pool exit queue", () => {
     assert.fieldEquals("Bucket", bucketId(), "deposit", "0")
     assert.fieldEquals("Bucket", bucketId(), "exchangeRate", "1")
     assert.fieldEquals("Bucket", bucketId(), "updatedAtBlockNumber", "102")
+    assert.fieldEquals("Bucket", bucketId(), "balancesAtBlockNumber", "103")
     assert.fieldEquals("Bucket", bucketId(), "bankruptcyTime", blockTimestamp(103).toString())
   })
 

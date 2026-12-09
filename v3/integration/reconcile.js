@@ -30,13 +30,12 @@ const path = require("path")
 const { Interface } = require("@ethersproject/abi")
 
 const { Chain, interfaceOf } = require("./chain")
-const { decodedEvents } = require("./events")
+const { decodedEvents, networkScenario } = require("./events")
 const { decimal, expectations } = require("./expected")
 
 const OUT = path.join(__dirname, ".out")
 
 const POOL = interfaceOf("ERC20Pool")
-const FACTORY = interfaceOf("ERC20PoolFactory")
 const INFO = interfaceOf("PoolInfoUtils")
 const MANAGER = interfaceOf("PositionManager")
 const BALANCE = new Interface(["function balanceOf(address) view returns (uint256)"])
@@ -99,24 +98,7 @@ async function main() {
     if (!process.env.RPC_URL) throw new Error("set RPC_URL to an endpoint of the network the subgraph indexes")
     chain = new Chain(process.env.RPC_URL)
     const config = JSON.parse(fs.readFileSync(configFile, "utf8"))
-    const lower = (address) => address.toLowerCase()
-    scenario = {
-      headBlock: meta.block.number,
-      startBlock: Math.min(...config.deployments.map((deployment) => deployment.factory.startBlock)),
-      deployments: config.deployments.map((deployment) => ({
-        poolVersion: deployment.poolVersion,
-        factory: { address: lower(deployment.factory.address) },
-        positionManager: { address: lower(deployment.positionManager.address) },
-        poolInfoUtils: lower(deployment.poolInfoUtils),
-        poolInfoUtilsMulticall: lower(deployment.poolInfoUtilsMulticall)
-      })),
-      pools: {}
-    }
-    for (const deployment of scenario.deployments) {
-      const factory = { address: deployment.factory.address, iface: FACTORY }
-      const [deployed] = await chain.call(factory, "getDeployedPoolsList", [], scenario.headBlock)
-      for (const pool of deployed) scenario.pools[lower(pool)] = lower(pool)
-    }
+    scenario = await networkScenario(chain, config, meta.block.number)
   } else {
     scenario = JSON.parse(fs.readFileSync(path.join(OUT, "scenario.json"), "utf8"))
     chain = new Chain(process.env.RPC_URL || scenario.rpcUrl)
@@ -160,12 +142,17 @@ async function main() {
 
   // Every entity of a kind as it was at a block, a thousand at a time. The pages follow the ids:
   // a hosted endpoint refuses to skip more than a few thousand entities.
-  const all = async (entity, selection, at) => {
+  const all = async (entity, selection, at, filter = "") => {
     const items = []
     let last = null
     for (;;) {
-      const after = last === null ? "" : `where: { id_gt: "${last}" }, `
-      const page = (await graphql(url, `{ ${plural[entity]}(first: 1000, orderBy: id, ${after}${at}) { id ${selection} } }`))[plural[entity]]
+      const filters = []
+      if (filter) filters.push(`{ ${filter} }`)
+      if (last !== null) filters.push(`{ id_gt: "${last}" }`)
+      let where = ""
+      if (filters.length === 1) where = `where: ${filters[0]}, `
+      if (filters.length === 2) where = `where: { and: [${filters.join(", ")}] }, `
+      const page = (await graphql(url, `{ ${plural[entity]}(first: 1000, orderBy: id, ${where}${at}) { id ${selection} } }`))[plural[entity]]
       items.push(...page)
       if (page.length < 1000) return items
       last = page[page.length - 1].id
@@ -224,7 +211,7 @@ async function main() {
 
   const pools = await all(
     "Pool",
-    `id updatedAtBlockNumber factory { id } quoteToken { id decimals } collateralToken { id decimals }
+    `id updatedAtBlockNumber factory { id } quoteToken { id } collateralToken { id }
      poolSize debt inflator borrowRate rateAtTarget utilization lendRate quoteTokenBalance collateralBalance
      escrowedQuote availableQuote quoteSurplus quoteSurplusClaimable quoteSurplusLotRemaining
      collateralSurplus collateralSurplusClaimable collateralSurplusLotRemaining`,
@@ -247,8 +234,11 @@ async function main() {
     const [available] = await chain.call(info, "availableQuoteTokenAmount", [pool.id], block)
     const quoteSurplus = await chain.call(info, "poolQuoteSurplusInfo", [pool.id], block)
     const collateralSurplus = await chain.call(info, "poolCollateralSurplusInfo", [pool.id], block)
-    const balance = async (token) =>
-      (await chain.call({ address: token.id, iface: BALANCE }, "balanceOf", [pool.id], block))[0] * 10n ** BigInt(18 - token.decimals)
+    const balance = async (token, scaleGetter) => {
+      const [raw] = await chain.call({ address: token.id, iface: BALANCE }, "balanceOf", [pool.id], block)
+      const [scale] = await chain.call(poolAt(pool.id), scaleGetter, [], block)
+      return raw * scale
+    }
 
     same(what("poolSize"), pool.poolSize, decimal(poolSize))
     same(what("inflator"), pool.inflator, decimal(inflator))
@@ -257,8 +247,8 @@ async function main() {
     same(what("rateAtTarget"), pool.rateAtTarget, decimal(rateAtTarget))
     same(what("utilization"), pool.utilization, decimal(utilization))
     same(what("lendRate"), pool.lendRate, decimal(wmul(wmul(rate, LENDER_SHARE), utilization)))
-    same(what("quoteTokenBalance"), pool.quoteTokenBalance, decimal(await balance(pool.quoteToken)))
-    same(what("collateralBalance"), pool.collateralBalance, decimal(await balance(pool.collateralToken)))
+    same(what("quoteTokenBalance"), pool.quoteTokenBalance, decimal(await balance(pool.quoteToken, "quoteTokenScale")))
+    same(what("collateralBalance"), pool.collateralBalance, decimal(await balance(pool.collateralToken, "collateralScale")))
     same(what("escrowedQuote"), pool.escrowedQuote, decimal(escrowed))
     same(what("availableQuote"), pool.availableQuote, decimal(available))
     same(what("quoteSurplus"), pool.quoteSurplus, decimal(quoteSurplus[0]))
@@ -269,23 +259,35 @@ async function main() {
     same(what("collateralSurplusLotRemaining"), pool.collateralSurplusLotRemaining, decimal(collateralSurplus[2]))
   }
 
-  for (const bucket of await all("Bucket", `id pool { id } bucketIndex updatedAtBlockNumber bucketPrice deposit collateral lpb exchangeRate`, at)) {
-    const block = Number(bucket.updatedAtBlockNumber)
-    if (block === 0) {
+  for (const bucket of await all("Bucket", `id pool { id } bucketIndex updatedAtBlockNumber balancesAtBlockNumber bucketPrice deposit collateral lpb exchangeRate`, at)) {
+    const priceBlock = Number(bucket.updatedAtBlockNumber)
+    const balancesBlock = Number(bucket.balancesAtBlockNumber)
+    const what = (name, block) => `Bucket ${bucket.bucketIndex} of ${bucket.pool.id} ${name} at block ${block}`
+    const pool = poolAt(bucket.pool.id)
+    if (priceBlock > 0) {
+      const [price] = await chain.call(infoOf(bucket.pool.id), "bucketInfo", [bucket.pool.id, bucket.bucketIndex], priceBlock)
+      same(what("bucketPrice", priceBlock), bucket.bucketPrice, decimal(price))
+    } else {
+      // The only events for a bucket may predate its reader.
+      same(what("bucketPrice", priceBlock), bucket.bucketPrice, "0")
+    }
+    if (balancesBlock === 0) {
       unread += 1
       continue
     }
-    const what = (name) => `Bucket ${bucket.bucketIndex} of ${bucket.pool.id} ${name} at block ${block}`
-    const [price, , , , exchangeRate] = await chain.call(infoOf(bucket.pool.id), "bucketInfo", [bucket.pool.id, bucket.bucketIndex], block)
-    // the pool's own view of the bucket, not the reader's
-    const [lp, collateral, deposit] = await chain.call(poolAt(bucket.pool.id), "bucketInfo", [bucket.bucketIndex], block)
-    same(what("bucketPrice"), bucket.bucketPrice, decimal(price))
-    same(what("deposit"), bucket.deposit, decimal(deposit))
-    same(what("collateral"), bucket.collateral, decimal(collateral))
-    same(what("lpb"), bucket.lpb, decimal(lp))
-    same(what("exchangeRate"), bucket.exchangeRate, decimal(exchangeRate))
+    const [lp, collateral, deposit] = await chain.call(pool, "bucketInfo", [bucket.bucketIndex], balancesBlock)
+    const [rate] = await chain.call(pool, "bucketExchangeRate", [bucket.bucketIndex], balancesBlock)
+    same(what("deposit", balancesBlock), bucket.deposit, decimal(deposit))
+    same(what("collateral", balancesBlock), bucket.collateral, decimal(collateral))
+    same(what("lpb", balancesBlock), bucket.lpb, decimal(lp))
+    same(what("exchangeRate", balancesBlock), bucket.exchangeRate, decimal(rate))
   }
 
+  // Verify the client-facing filter against effective LP at head, including the marked
+  // holders that retain claims from an older epoch and the forfeited rows that must disappear.
+  const currentLenders = new Set((await all(
+    "Lend", "", at, "or: [{ epoch_: { active: true } }, { marked: true }]"
+  )).map((row) => row.id))
   for (const lend of await all(
     "Lend",
     `id pool { id } bucketIndex lender updatedAtBlockNumber lpb lpbValueInQuote depositTime marked liveLpb fundedValueInQuote`,
@@ -294,6 +296,8 @@ async function main() {
     const block = Number(lend.updatedAtBlockNumber)
     const what = (name) => `Lend of ${lend.lender} in bucket ${lend.bucketIndex} of ${lend.pool.id} ${name} at block ${block}`
     const pool = poolAt(lend.pool.id)
+    const [headLp] = await chain.call(pool, "lenderInfo", [lend.bucketIndex, lend.lender], head)
+    same(`current lender query at block ${head} for ${lend.id}`, currentLenders.has(lend.id), headLp > 0n)
     const position = [lend.pool.id, lend.bucketIndex, lend.lender]
     const [poolLp, depositTime] = await chain.call(pool, "lenderInfo", [lend.bucketIndex, lend.lender], block)
     same(what("lpb"), lend.lpb, decimal(poolLp))
@@ -341,7 +345,17 @@ async function main() {
     same(what("collateralPledged"), loan.collateralPledged, decimal(collateral))
     same(what("t0Tp"), loan.t0Tp, decimal(t0Tp))
     // t0Tp at the pool's inflator: a product of two 18-decimal numbers, of which a BigDecimal keeps 34 digits
-    const [, inflator] = await chain.call(infoOf(loan.pool.id), "poolLoansInfo", [loan.pool.id], block)
+    // The loan uses the cached projection if the pool refreshed in this block,
+    // and the pool's persisted inflator when the external readers were unavailable.
+    let inflator = 0n
+    if (t0Tp !== 0n) {
+      const snapshot = await graphql(url, `{ pool(id: "${loan.pool.id}", block: { number: ${block} }) { updatedAtBlockNumber } }`)
+      if (Number(snapshot.pool.updatedAtBlockNumber) === block) {
+        ;[, inflator] = await chain.call(infoOf(loan.pool.id), "poolLoansInfo", [loan.pool.id], block)
+      } else {
+        ;[inflator] = await chain.call(poolAt(loan.pool.id), "inflatorInfo", [], block)
+      }
+    }
     const product = t0Tp * inflator * 10n ** 4n
     const difference = scaled(loan.thresholdPrice) - product
     refreshed += 1
@@ -352,21 +366,51 @@ async function main() {
     }
   }
 
+  // The pool exposes the same balances and rate as its bucket reader. A revert
+  // can leave an NFT's valuation older than the LP/deposit-time snapshot.
+  async function positionWorth(pool, index, lp, block) {
+    try {
+      const [, collateral, deposit] = await chain.call(pool, "bucketInfo", [index], block)
+      if (deposit === 0n && collateral === 0n) return 0n
+      const [rate] = await chain.call(pool, "bucketExchangeRate", [index], block)
+      return lp * rate / WAD
+    } catch (error) {
+      if (!/revert|out of gas|invalid opcode/i.test(error.message)) throw error
+      return null
+    }
+  }
+
+  const currentNftLends = new Set((await all(
+    "PositionLend", "", at, "epoch_: { active: true }"
+  )).map((row) => row.id))
   for (const lend of await all(
     "PositionLend",
-    `id pool { id } bucketIndex updatedAtBlockNumber lpb lpbValueInQuote depositTime position { tokenId positionManager { id } }`,
+    `id pool { id } bucketIndex updatedAtBlockNumber quoteValueUpdatedAtBlockNumber lpb lpbValueInQuote depositTime position { tokenId positionManager { id } }`,
     at
   )) {
     const block = Number(lend.updatedAtBlockNumber)
     const manager = { address: lend.position.positionManager.id, iface: MANAGER }
     const what = (name) => `PositionLend of token ${lend.position.tokenId} in bucket ${lend.bucketIndex} ${name} at block ${block}`
+    const [headLp] = await chain.call(manager, "getPositionInfo", [lend.position.tokenId, lend.bucketIndex], head)
+    same(`current NFT lender query at block ${head} for ${lend.id}`, currentNftLends.has(lend.id), headLp > 0n)
     const [lp, depositTime] = await chain.call(manager, "getPositionInfo", [lend.position.tokenId, lend.bucketIndex], block)
-    const [, deposit, collateral, , exchangeRate] = await chain.call(infoOf(lend.pool.id), "bucketInfo", [lend.pool.id, lend.bucketIndex], block)
     same(what("lpb"), lend.lpb, decimal(lp))
     same(what("depositTime"), lend.depositTime, depositTime)
-    // LP at the bucket's exchange rate, rounded down; nothing for a bucket that holds nothing
-    const worth = deposit === 0n && collateral === 0n ? 0n : (lp * exchangeRate) / WAD
-    same(what("lpbValueInQuote"), lend.lpbValueInQuote, decimal(worth))
+    const pool = poolAt(lend.pool.id)
+    const valuedAt = Number(lend.quoteValueUpdatedAtBlockNumber)
+    let worth = await positionWorth(pool, lend.bucketIndex, lp, block)
+    if (worth !== null) {
+      same(what("quoteValueUpdatedAtBlockNumber"), valuedAt, block)
+    } else if (valuedAt === 0) {
+      worth = 0n
+    } else if (valuedAt >= block) {
+      failures.push(`${what("quoteValueUpdatedAtBlockNumber")}: unavailable valuation at block ${valuedAt}`)
+    } else {
+      const [valuedLp] = await chain.call(manager, "getPositionInfo", [lend.position.tokenId, lend.bucketIndex], valuedAt)
+      worth = await positionWorth(pool, lend.bucketIndex, valuedLp, valuedAt)
+      if (worth === null) failures.push(`${what("lpbValueInQuote")}: unavailable at valuation block ${valuedAt}`)
+    }
+    if (worth !== null) same(what("lpbValueInQuote"), lend.lpbValueInQuote, decimal(worth))
   }
 
   const refreshedFailures = failures.length - finalFailures
