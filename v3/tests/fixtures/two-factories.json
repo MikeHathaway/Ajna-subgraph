@@ -3,6 +3,7 @@
   "deployments": [
     {
       "description": "placeholder addresses: first factory, with its own PositionManager and readers",
+      "poolVersion": "current",
       "factory": {
         "address": "0x00000000000000000000000000000000000000f1",
         "startBlock": 100
@@ -16,6 +17,7 @@
     },
     {
       "description": "placeholder addresses: second factory, with its own PositionManager and readers",
+      "poolVersion": "current",
       "factory": {
         "address": "0x00000000000000000000000000000000000000f2",
         "startBlock": 200

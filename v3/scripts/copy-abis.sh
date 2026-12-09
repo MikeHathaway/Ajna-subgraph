@@ -34,45 +34,32 @@ sha256() {
 }
 
 check() {
+  local lock="$1"
+  local directory="${lock%/*}"
+  shift
   local failed=0
-  for contract in "${CONTRACTS[@]}"; do
-    local file="abis/${contract}.json"
+  for contract in "$@"; do
+    local file="${directory}/${contract}.json"
     local expected
-    expected=$(jq -r --arg file "${contract}.json" '.abis[$file] // empty' "$LOCK")
+    expected=$(jq -r --arg file "${contract}.json" '.abis[$file] // empty' "$lock")
     if [ ! -f "$file" ]; then
       echo "missing ${file}" >&2
       failed=1
     elif [ "$(sha256 "$file")" != "$expected" ]; then
-      echo "${file} does not match ${LOCK}" >&2
+      echo "${file} does not match ${lock}" >&2
       failed=1
     fi
   done
   if [ "$failed" -ne 0 ]; then
-    echo "Re-run ./scripts/copy-abis.sh <ajna-v3 checkout> so the ABIs and the recorded commit agree." >&2
     exit 1
   fi
-  echo "abis/ matches ajna-v3 $(jq -r '.commit' "$LOCK")"
-
-  local name
-  while IFS= read -r name; do
-    local file="abis/grants/${name}"
-    if [ ! -f "$file" ]; then
-      echo "missing ${file}" >&2
-      failed=1
-    elif [ "$(sha256 "$file")" != "$(jq -r --arg file "$name" '.abis[$file]' "$GRANTS_LOCK")" ]; then
-      echo "${file} does not match ${GRANTS_LOCK}" >&2
-      failed=1
-    fi
-  done < <(jq -r '.abis | keys[]' "$GRANTS_LOCK")
-  if [ "$failed" -ne 0 ]; then
-    echo "The ABIs in abis/grants/ are those of deployed contracts: restore them, or record what replaced them in ${GRANTS_LOCK}." >&2
-    exit 1
-  fi
-  echo "abis/grants/ matches ajna-grants $(jq -r '.commit' "$GRANTS_LOCK")"
+  echo "${directory}/ matches $(basename "$lock" .lock.json) $(jq -r '.commit' "$lock")"
 }
 
 if [ "$CHECKOUT" = "--check" ]; then
-  check
+  check "$LOCK" "${CONTRACTS[@]}"
+  check abis/da4d2560/ajna-v3.lock.json ERC20Pool
+  check "$GRANTS_LOCK" AjnaToken BurnWrappedAjna GrantFund
   exit 0
 fi
 
@@ -119,4 +106,6 @@ for contract in "${CONTRACTS[@]}"; do
 done
 mv "${staging}/lock.json" "$LOCK"
 
-check
+check "$LOCK" "${CONTRACTS[@]}"
+check abis/da4d2560/ajna-v3.lock.json ERC20Pool
+check "$GRANTS_LOCK" AjnaToken BurnWrappedAjna GrantFund

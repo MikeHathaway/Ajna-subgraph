@@ -2,7 +2,8 @@
   "network": "sepolia",
   "deployments": [
     {
-      "description": "30-day loan term",
+      "description": "November 2026 30-day loan term",
+      "poolVersion": "da4d2560",
       "factory": {
         "address": "0x7cc928b862c9f0c7c5b1b1edcfd4e4e71f4d2b4c",
         "startBlock": 12197818
@@ -13,6 +14,20 @@
       },
       "poolInfoUtils": "0xcda8ae827582f174b5d938c258a09db7a71c92ef",
       "poolInfoUtilsMulticall": "0x2ace86b638676f7f6b17db4646c7ed00e42b7df9"
+    },
+    {
+      "description": "December 2026 30-day loan term",
+      "poolVersion": "current",
+      "factory": {
+        "address": "0xb266a5a373943862472b85ed3fcd6cbf7e88f6cb",
+        "startBlock": 12290072
+      },
+      "positionManager": {
+        "address": "0x69f2f891837258b3c1bfa712d881d7e95a8afcb2",
+        "startBlock": 12290076
+      },
+      "poolInfoUtils": "0xd7666de760943168f2f7e48b4229125892e5ed18",
+      "poolInfoUtilsMulticall": "0xed566f9f361989bdfd57dcca4be908afde3ecf40"
     }
   ]
 }

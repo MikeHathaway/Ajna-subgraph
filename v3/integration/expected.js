@@ -39,6 +39,10 @@ const EVENT_ENTITY = {
   RemoveCollateral: "RemoveCollateral",
   RemoveQuoteToken: "RemoveQuoteToken",
   MarkQuoteForWithdrawal: "MarkQuoteForWithdrawal",
+  MarkForWithdrawal: "MarkForWithdrawal",
+  SetExitDelegates: "SetExitDelegates",
+  BucketBankruptcy: "BucketBankruptcy",
+  ExitRemainderToSurplus: "ExitRemainderToSurplus",
   ExitQueueFunded: "ExitQueueFunded",
   TransferLP: "TransferLP",
   DrawDebt: "DrawDebt",
@@ -170,6 +174,8 @@ async function expectations(chain, scenario, events, alias) {
         allowances: new Map(),
         transferors: new Map(),
         delegates: new Map(),
+        exitDelegates: new Map(),
+        bankruptcies: new Map(),
         marks: new Map(),
         kicks: { Quote: 0, Collateral: 0 },
         failures: 0,
@@ -204,10 +210,17 @@ async function expectations(chain, scenario, events, alias) {
     const allowance = (owner, spender, index) =>
       pool.allowances.set(pairKey(owner, spender, index), { owner: owner.toLowerCase(), spender: spender.toLowerCase(), index })
 
-    if (name === "AddQuoteToken" || name === "RemoveQuoteToken" || name === "MarkQuoteForWithdrawal") {
+    const isMark = name === "MarkQuoteForWithdrawal" || name === "MarkForWithdrawal"
+    if (name === "AddQuoteToken" || name === "RemoveQuoteToken" || isMark) {
       pool.buckets.add(args.index)
+      if (name === "MarkForWithdrawal") field(name, eventId(event), "marker", alias(args.marker))
       lend(args.index, args.lender)
-      if (name === "MarkQuoteForWithdrawal") pool.marks.set(pairKey(args.index, args.lender), { index: args.index, lender: args.lender })
+      if (name === "RemoveQuoteToken" && args.amount === 0n && args.lpRedeemed > 0n) {
+        field(name, eventId(event), "amount", "0")
+        field(name, eventId(event), "lpRedeemed", decimal(args.lpRedeemed))
+        field(name, eventId(event), "isExitClaim", true)
+      }
+      if (isMark) pool.marks.set(pairKey(args.index, args.lender), { index: args.index, lender: args.lender })
     } else if (name === "AddCollateral") {
       pool.buckets.add(args.index)
       lend(args.index, args.actor)
@@ -218,6 +231,17 @@ async function expectations(chain, scenario, events, alias) {
       pool.buckets.add(args.from).add(args.to)
       lend(args.from, args.lender)
       lend(args.to, args.lender)
+    } else if (name === "SetExitDelegates") {
+      for (const delegate of args.delegates) {
+        pool.exitDelegates.set(pairKey(args.lender, delegate), { lender: args.lender.toLowerCase(), delegate: delegate.toLowerCase() })
+      }
+    } else if (name === "BucketBankruptcy") {
+      pool.buckets.add(args.index)
+      pool.bankruptcies.set(args.index, event.block)
+      field("BucketBankruptcy", eventId(event), "lpForfeited", decimal(args.lpForfeited))
+    } else if (name === "ExitRemainderToSurplus") {
+      pool.buckets.add(args.index)
+      field("ExitRemainderToSurplus", eventId(event), "quote", decimal(args.quote))
     } else if (name === "ExitQueueFunded") {
       pool.buckets.add(args.index)
     } else if (name === "TransferLP") {
@@ -234,6 +258,13 @@ async function expectations(chain, scenario, events, alias) {
       loan(args.fromLoanId)
       // a loan the pool has not named before was opened by this move
       if (!pool.loans.has(args.toLoanId)) loan(args.toLoanId).movedFrom = args.fromLoanId
+      if (args.fromBucketIndex === args.toBucketIndex && args.debtMoved > 0n) {
+        const id = eventId(event)
+        field("MoveLoan", id, "fromLoan", loanEntityId(event.address, args.fromLoanId))
+        field("MoveLoan", id, "toLoan", loanEntityId(event.address, args.toLoanId))
+        field("MoveLoan", id, "fromBucket", bucketId(event.address, args.fromBucketIndex))
+        field("MoveLoan", id, "toBucket", bucketId(event.address, args.toBucketIndex))
+      }
     } else if (name === "LoanCalled") {
       loan(args.loanId).call = eventId(event)
     } else if (name === "SetBorrowerDelegates") {
@@ -297,6 +328,7 @@ async function expectations(chain, scenario, events, alias) {
   let placeCount = 0
   let allowanceCount = 0
   let delegateCount = 0
+  let exitDelegateCount = 0
   let transferorCount = 0
   let loanCount = 0
   let auctionCount = 0
@@ -340,6 +372,8 @@ async function expectations(chain, scenario, events, alias) {
       const id = bucketId(address, index)
       const [, , , queueHead, queueTail, escrowQuote, escrowCollateral] = await read(address, POOL, "lenderExit", [index, ZERO_ADDRESS])
       field("Bucket", id, "bucketIndex", index)
+      const bankruptcyTime = pool.bankruptcies.has(index) ? (await read(address, POOL, "bucketBankruptcyTime", [index]))[0] : 0n
+      field("Bucket", id, "bankruptcyTime", bankruptcyTime)
       field("Bucket", id, "bucketPrice", decimal((await chain.call(info, "indexToPrice", [index], head))[0]))
       field("Bucket", id, "t0debt", decimal((await read(address, POOL, "bucketT0Debt", [index]))[0]))
       field("Bucket", id, "queueHead", decimal(queueHead))
@@ -417,6 +451,17 @@ async function expectations(chain, scenario, events, alias) {
         absent("BorrowerDelegate", id)
       }
     }
+    for (const { lender, delegate } of pool.exitDelegates.values()) {
+      const id = address + utf8("|") + alias(lender).slice(2) + utf8("|") + alias(delegate).slice(2)
+      const [approved] = await read(address, POOL, "approvedExitDelegates", [lender, delegate])
+      if (approved) {
+        exitDelegateCount += 1
+        field("ExitDelegate", id, "lender", alias(lender))
+        field("ExitDelegate", id, "delegate", alias(delegate))
+      } else {
+        absent("ExitDelegate", id)
+      }
+    }
     for (const { lender, transferor } of pool.transferors.values()) {
       const id = address + utf8("|") + alias(lender).slice(2) + utf8("|") + alias(transferor).slice(2)
       const [approved] = await read(address, POOL, "approvedTransferors", [lender, transferor])
@@ -447,6 +492,7 @@ async function expectations(chain, scenario, events, alias) {
   count("ExitQueuePlace", placeCount)
   count("Loan", loanCount)
   count("BorrowerDelegate", delegateCount)
+  count("ExitDelegate", exitDelegateCount)
   count("LPTransferor", transferorCount)
   count("LPAllowance", allowanceCount)
   count("SurplusAuction", auctionCount)

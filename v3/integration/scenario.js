@@ -223,7 +223,9 @@ async function main() {
   await send(lenderB, pool(P1), "removeQuoteToken", [wad(1000), I2])
   // Lender A asks to leave the bucket. Only the quote that is not lent out can pay for their LP
   // at once; the rest of their place waits on the queue.
-  await send(lenderA, pool(P1), "markQuoteForWithdrawal", [I2])
+  await send(lenderA, pool(P1), "setExitDelegates", [[delegate, other], true])
+  await send(lenderA, pool(P1), "setExitDelegates", [[other], false])
+  await send(delegate, pool(P1), "markForWithdrawal", [lenderA, I2])
   // a repayment into the bucket funds more of the place before the borrower's own event
   await send(borrowerB, pool(P1), "repayDebt", [borrowerB, wad(1000), 0n, borrowerB, ANY_BUCKET, loans.tight])
 
@@ -237,6 +239,8 @@ async function main() {
     const args = [borrowerA, loans.moved, "0x" + "00".repeat(32), I1, MAX, MAX]
     loans.movedTo = (await send(borrowerA, pool(P1), "moveLoan", args)).returned[0]
   }
+  // Renew a whole loan in its original bucket; its successor receives a new id and expiry.
+  loans.renewed = (await send(borrowerA, pool(P1), "renewLoan", [borrowerA, loans.movedTo])).returned[0]
   // collateral alone moved between two of the borrower's loans
   await send(borrowerA, pool(P1), "moveLoan", [borrowerA, loans.roomy, loans.redrawn, ANY_BUCKET, 0n, wad("0.1")])
   // anyone can move a loan to a bucket with a higher price
@@ -405,7 +409,72 @@ async function main() {
 
   // A lender who marks and does not claim: the quote that is not lent out funds their whole
   // place at once, and they stay on the queue, funded, until they come for it.
-  await send(positionBuyer, pool(P1), "markQuoteForWithdrawal", [I1])
+  await send(positionBuyer, pool(P1), "markForWithdrawal", [positionBuyer, I1])
+
+  // Mark the whole balance of a debt-free bucket holding both tokens. After the
+  // transferable quote is escrowed, the remaining fraction moves to surplus.
+  await send(lenderB, pool(P1), "addQuoteToken", [wad(3), I4 + 1n, NO_EXPIRY])
+  await send(lenderB, pool(P1), "moveQuoteToken", [wad("1.5000005"), I4 + 1n, I4 + 2n, NO_EXPIRY])
+  await send(lenderA, pool(P1), "addCollateral", [wad(1), I4 + 2n, NO_EXPIRY])
+  await send(lenderA, pool(P1), "markForWithdrawal", [lenderA, I4 + 2n])
+  await send(lenderB, pool(P1), "markForWithdrawal", [lenderB, I4 + 2n])
+
+  // Follow a lender through a loss on a called loan and withdrawal of the last
+  // assets. The pool forfeits the residual LP when that bucket empties.
+  log("bucket bankruptcy")
+  const P4 = await deployPool(d30, coll, quote18, wad(2))
+  await fund(lenderA, quote18, 100_000, P4)
+  await fund(borrowerA, coll, 2_000_000, P4)
+  await send(lenderA, pool(P4), "addQuoteToken", [wad(20_000), I1, NO_EXPIRY])
+  await send(lenderA, pool(P4), "addQuoteToken", [wad(2000), I2, NO_EXPIRY])
+  await chain.advance(30 * MINUTES)
+  await draw(borrowerA, borrowerA, P4, wad(19_900), I1, wad(1_000_000))
+  const called = await draw(borrowerA, borrowerA, P4, wad(1000), I2, wad(1051))
+  for (let day = 0; day < 16; day++) {
+    await chain.advance(DAYS)
+    await send(keeper, pool(P4), "updateInterest", [])
+  }
+  const [inflator] = await chain.call(pool(P4), "inflatorInfo")
+  const [t0Debt] = await chain.call(pool(P4), "bucketT0Debt", [I2])
+  const [, , deposit] = await chain.call(pool(P4), "bucketInfo", [I2])
+  const unused = deposit - (t0Debt * inflator + wad("0.5")) / wad(1)
+  await send(lenderA, pool(P4), "removeQuoteToken", [unused, I2])
+  await send(keeper, pool(P4), "callLoan", [called])
+  await send(lenderA, pool(P4), "removeQuoteToken", [MAX, I2])
+  await send(lenderA, pool(P4), "removeCollateral", [MAX, I2])
+
+  // Two NFTs hold the manager's LP in the same bucket. Only the buyer's NFT moves;
+  // the untouched NFT must keep both its LP balance and its deposit timestamp.
+  const shared = I4 + 10n
+  await fund(positionBuyer, quote, 1000, P1)
+  await send(positionBuyer, pool(P1), "addQuoteToken", [wad(200), shared, NO_EXPIRY])
+  await send(positionBuyer, pool(P1), "increaseLPAllowance", [manager30.address, [shared], [MAX]])
+  await send(positionBuyer, manager30, "memorializePositions", [P1, positions.kept, [shared]])
+  positions.sibling = (await send(positionOwner, manager30, "mint", [P1, positionOwner])).returned[0]
+  await send(positionOwner, pool(P1), "addQuoteToken", [wad(350), shared, NO_EXPIRY])
+  await send(positionOwner, pool(P1), "increaseLPAllowance", [manager30.address, [shared], [MAX]])
+  await send(positionOwner, manager30, "memorializePositions", [P1, positions.sibling, [shared]])
+  const sibling = () => chain.call(manager30, "getPositionInfo", [positions.sibling, shared])
+  const [beforeLp, beforeTime] = await sibling()
+  await send(positionBuyer, manager30, "moveLiquidity", [P1, positions.kept, shared, shared + 1n, NO_EXPIRY])
+  const [afterLp, afterTime] = await sibling()
+  if (beforeLp === 0n || afterLp !== beforeLp || afterTime !== beforeTime) {
+    throw new Error("moving one NFT changed its sibling's deposit")
+  }
+
+  // A lender whose funded place is below the smallest payable unit can clear
+  // it with a max claim. Keep the zero-amount event and delete the marked place.
+  const dustBucket = 2550n
+  await send(lenderB, pool(P1), "addQuoteToken", [wad(1000), dustBucket, NO_EXPIRY])
+  await send(lenderA, pool(P1), "addCollateral", [1n, dustBucket, NO_EXPIRY])
+  await send(lenderA, pool(P1), "markForWithdrawal", [lenderA, dustBucket])
+  const [beforeClaim] = await chain.call(pool(P1), "lenderInfo", [dustBucket, lenderA])
+  const claim = await send(lenderA, pool(P1), "removeQuoteToken", [MAX, dustBucket])
+  const [paid, redeemed] = claim.returned
+  const [stillMarked] = await chain.call(pool(P1), "lenderExit", [dustBucket, lenderA])
+  if (paid !== 0n || redeemed !== beforeClaim || redeemed === 0n || stillMarked) {
+    throw new Error("expected a zero-payout claim to redeem the whole marked place")
+  }
 
   /********************************/
   /*** A pool that cannot accrue ***/
@@ -426,6 +495,7 @@ async function main() {
   const head = await chain.blockNumber()
   const deployments = [d30, d7].map((deployment) => ({
     description: deployment.description,
+    poolVersion: "current",
     factory: { address: deployment.factory.address, startBlock: deployment.factory.block },
     positionManager: { address: deployment.manager.address, startBlock: deployment.manager.block },
     poolInfoUtils: deployment.info.address,
@@ -435,7 +505,7 @@ async function main() {
   // every event the subgraph has a handler for must have been emitted
   const sources = [
     { abi: "ERC20PoolFactory", addresses: [d30.factory.address, d7.factory.address] },
-    { abi: "ERC20Pool", addresses: [P1, P2, P3] },
+    { abi: "ERC20Pool", addresses: [P1, P2, P3, P4] },
     { abi: "PositionManager", addresses: [d30.manager.address, d7.manager.address] }
   ]
   const counts = {}
@@ -464,7 +534,7 @@ async function main() {
     headBlock: head,
     deployments,
     tokens: { ajna: ajna.address, coll: coll.address, quote: quote.address, coll8: coll8.address, quote18: quote18.address },
-    pools: { P1, P2, P3 },
+    pools: { P1, P2, P3, P4 },
     accounts: { deployer, lenderA, lenderB, borrowerA, borrowerB, keeper, delegate, positionOwner, positionBuyer, other },
     buckets: [I1, I2, I3, I4].map(Number),
     loans,

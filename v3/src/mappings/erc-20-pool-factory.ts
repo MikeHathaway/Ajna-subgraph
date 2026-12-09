@@ -2,7 +2,7 @@ import { log } from "@graphprotocol/graph-ts"
 
 import { PoolCreated as PoolCreatedEvent } from "../../generated/ERC20PoolFactory/ERC20PoolFactory"
 import { PoolCreated } from "../../generated/schema"
-import { ERC20Pool } from "../../generated/templates"
+import { ERC20Pool, ERC20PoolLegacy } from "../../generated/templates"
 
 import { ONE_BI } from "../utils/constants"
 import { eventId } from "../utils/convert"
@@ -12,7 +12,8 @@ import { loadOrCreateFactory } from "../utils/pool/pool-factory"
 import { loadOrCreateToken } from "../utils/token-erc20"
 
 export function handlePoolCreated(event: PoolCreatedEvent): void {
-  if (deploymentForFactory(event.address) == null) {
+  const deployment = deploymentForFactory(event.address)
+  if (deployment == null) {
     // subgraph.yaml and the deployment list are generated from the same config, so this means they
     // are out of sync. Stop rather than index pools without their reader contracts.
     log.critical("handlePoolCreated: factory {} is not a configured deployment", [event.address.toHexString()])
@@ -53,5 +54,9 @@ export function handlePoolCreated(event: PoolCreatedEvent): void {
   poolCreated.save()
 
   // start indexing the pool's own events; its handlers load the Pool saved above
-  ERC20Pool.create(event.params.pool_)
+  if (deployment.isLegacy) {
+    ERC20PoolLegacy.create(event.params.pool_)
+  } else {
+    ERC20Pool.create(event.params.pool_)
+  }
 }

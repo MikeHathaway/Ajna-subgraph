@@ -27,3 +27,9 @@ export const POOL_INFO_UTILS_MULTICALL: string[] = [
   "{{poolInfoUtilsMulticall}}",
 {{/deployments}}
 ]
+
+export const LEGACY_POOLS: boolean[] = [
+{{#deployments}}
+  {{isLegacy}},
+{{/deployments}}
+]

@@ -5,9 +5,11 @@ import {
   AddCollateral,
   AddQuoteToken,
   ApproveLPTransferors,
+  BucketBankruptcy,
   DecreaseLPAllowance,
   DrawDebt,
   ExitQueueFunded,
+  ExitRemainderToSurplus,
   Flashloan,
   ImproveLoan,
   IncreaseLPAllowance,
@@ -16,7 +18,7 @@ import {
   KickQuoteSurplusAuction,
   LoanCalled,
   LoanClosed,
-  MarkQuoteForWithdrawal,
+  MarkForWithdrawal,
   MoveLoan,
   MoveQuoteToken,
   RemoveCollateral,
@@ -25,11 +27,13 @@ import {
   RevokeLPAllowance,
   RevokeLPTransferors,
   SetBorrowerDelegates,
+  SetExitDelegates,
   TakeCollateralSurplus,
   TakeQuoteSurplus,
   TransferLP,
   UpdateInterestRate
 } from "../../generated/templates/ERC20Pool/ERC20Pool"
+import { MarkQuoteForWithdrawal } from "../../generated/templates/ERC20PoolLegacy/ERC20Pool"
 import { placeEvent } from "./common"
 
 // Each creator places its event (pool, block, log index) and then lists the event's parameters
@@ -469,6 +473,72 @@ export function createMarkQuoteForWithdrawalEvent(
     uintParam("lp", lp),
     uintParam("queueStart", queueStart)
   ]
+  return event
+}
+
+export function createSetExitDelegatesEvent(
+  pool: Address,
+  blockNumber: i32,
+  logIndex: i32,
+  lender: Address,
+  delegates: Address[],
+  approved: boolean
+): SetExitDelegates {
+  const event = changetype<SetExitDelegates>(newMockEvent())
+  placeEvent(event, pool, blockNumber, logIndex)
+  event.parameters = [
+    addressParam("lender", lender),
+    new ethereum.EventParam("delegates", ethereum.Value.fromAddressArray(delegates)),
+    new ethereum.EventParam("approved", ethereum.Value.fromBoolean(approved))
+  ]
+  return event
+}
+
+export function createMarkForWithdrawalEvent(
+  pool: Address,
+  blockNumber: i32,
+  logIndex: i32,
+  lender: Address,
+  index: i32,
+  marker: Address,
+  lp: BigInt,
+  queueStart: BigInt
+): MarkForWithdrawal {
+  const event = changetype<MarkForWithdrawal>(newMockEvent())
+  placeEvent(event, pool, blockNumber, logIndex)
+  event.parameters = [
+    addressParam("lender", lender),
+    indexParam("index", index),
+    addressParam("marker", marker),
+    uintParam("lp", lp),
+    uintParam("queueStart", queueStart)
+  ]
+  return event
+}
+
+export function createBucketBankruptcyEvent(
+  pool: Address,
+  blockNumber: i32,
+  logIndex: i32,
+  index: i32,
+  lpForfeited: BigInt
+): BucketBankruptcy {
+  const event = changetype<BucketBankruptcy>(newMockEvent())
+  placeEvent(event, pool, blockNumber, logIndex)
+  event.parameters = [indexParam("index", index), uintParam("lpForfeited", lpForfeited)]
+  return event
+}
+
+export function createExitRemainderToSurplusEvent(
+  pool: Address,
+  blockNumber: i32,
+  logIndex: i32,
+  index: i32,
+  quote: BigInt
+): ExitRemainderToSurplus {
+  const event = changetype<ExitRemainderToSurplus>(newMockEvent())
+  placeEvent(event, pool, blockNumber, logIndex)
+  event.parameters = [indexParam("index", index), uintParam("quote", quote)]
   return event
 }
 

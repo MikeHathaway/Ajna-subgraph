@@ -68,6 +68,9 @@ jobs:
             yarn configure "$config"
             yarn codegen
             yarn build
+            if [ "$config" = config/sepolia.json ]; then
+              yarn test erc-20-pool-factory
+            fi
           done
 
       # A manifest with several factories must keep building, and the tests cover every deployment.
@@ -80,7 +83,8 @@ jobs:
           yarn configure tests/fixtures/two-factories.json
           yarn codegen
           yarn build
-          yarn test | tee test.log
+          yarn test --recompile | tee test.log
           grep -q "replayed the recorded chain" test.log
+          grep -q "replayed the grant fund of mainnet" test.log
 
     timeout-minutes: 10

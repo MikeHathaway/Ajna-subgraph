@@ -8,8 +8,8 @@ import { wadToDecimal } from "../convert"
 import { getLendId } from "./lend"
 
 // The exit queue is followed from the pool's events instead of being read from chain, for two
-// reasons. The events give the queue exactly: the pool changes a bucket's queue and escrow, and
-// a lender's place, by the amounts its events carry and nowhere else. And whether a removal is a
+// reasons. Mark, funding and claim events describe the changes in log order. Bankruptcy
+// advances the head to the tail, which its handler reads from the pool. Whether a removal is a
 // claim from escrow depends on whether the lender was marked when it happened, which a read of
 // end-of-block state cannot tell: a lender can mark and claim everything within one block.
 //
@@ -48,12 +48,15 @@ export function openExitQueuePlace(
   place.markedAtTimestamp = block.timestamp
   place.save()
 
-  bucket.queueTail = wadToDecimal(queueStart.plus(lp))
+  // Bankruptcy can reveal the final queue bounds before this mark's log.
+  const tail = wadToDecimal(queueStart.plus(lp))
+  if (bucket.queueTail.lt(tail)) bucket.queueTail = tail
 }
 
 // ExitQueueFunded: the queue's head moved, and what paid for the LP it passed joined the escrow.
 export function fundExitQueue(bucket: Bucket, quote: BigInt, collateral: BigInt, queueHead: BigInt): void {
-  bucket.queueHead = wadToDecimal(queueHead)
+  const head = wadToDecimal(queueHead)
+  if (bucket.queueHead.lt(head)) bucket.queueHead = head
   bucket.escrowQuote = bucket.escrowQuote.plus(wadToDecimal(quote))
   bucket.escrowCollateral = bucket.escrowCollateral.plus(wadToDecimal(collateral))
 }
