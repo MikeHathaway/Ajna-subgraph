@@ -56,7 +56,13 @@ function buildView(config, configFile) {
   const deployments = config.deployments.map((entry, i) => {
     const where = `deployments[${i}]`
     if (entry === null || typeof entry !== "object") fail(`${where} must be an object`)
+    // Configs written before master support describe pools with the original event ABI.
+    const poolVersion = entry.poolVersion === undefined ? "da4d2560" : entry.poolVersion
+    if (poolVersion !== "current" && poolVersion !== "da4d2560") {
+      fail(`${where}.poolVersion must be "current" or "da4d2560"`)
+    }
     return {
+      isLegacy: poolVersion === "da4d2560",
       // Data source names must be unique. The first deployment keeps the bare names, because the
       // mappings import their generated event types from generated/ERC20PoolFactory and
       // generated/PositionManager.
@@ -73,7 +79,12 @@ function buildView(config, configFile) {
   const repeated = emitters.find((emitter, i) => emitters.indexOf(emitter) !== i)
   if (repeated) fail(`${repeated} is listed as a factory or PositionManager more than once`)
 
-  return { network: config.network, configFile, deployments }
+  // Both templates supply types imported by the shared mappings, including on a single-version network.
+  const poolTemplates = [
+    { name: "ERC20Pool", abiFile: "./abis/ERC20Pool.json", isLegacy: false },
+    { name: "ERC20PoolLegacy", abiFile: "./abis/da4d2560/ERC20Pool.json", isLegacy: true },
+  ]
+  return { network: config.network, configFile, deployments, poolTemplates }
 }
 
 // An event in the form the manifest uses, e.g. "Burn(indexed address,indexed uint256)".

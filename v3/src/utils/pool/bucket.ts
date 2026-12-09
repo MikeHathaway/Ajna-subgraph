@@ -39,6 +39,7 @@ export function updateBucket(pool: Pool, index: i32, block: ethereum.Block): Buc
     bucket.updatedAtBlockNumber = ZERO_BI
     bucket.updatedAtTimestamp = ZERO_BI
     // the exit queue fields follow the pool's events: see exit-queue.ts
+    bucket.bankruptcyTime = ZERO_BI
     bucket.queueHead = ZERO_BD
     bucket.queueTail = ZERO_BD
     bucket.escrowQuote = ZERO_BD

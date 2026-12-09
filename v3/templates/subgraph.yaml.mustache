@@ -95,8 +95,9 @@ dataSources:
       file: ./src/mappings/position-manager.ts
 {{/deployments}}
 templates:
+{{#poolTemplates}}
   - kind: ethereum
-    name: ERC20Pool
+    name: {{name}}
     network: {{network}}
     source:
       abi: ERC20Pool
@@ -123,7 +124,17 @@ templates:
         - Loan
         - LoanCalled
         - LoanClosed
+{{#isLegacy}}
         - MarkQuoteForWithdrawal
+{{/isLegacy}}
+{{^isLegacy}}
+        - MarkForWithdrawal
+        - SetExitDelegates
+        - ExitDelegate
+        - PositionLend
+        - BucketBankruptcy
+        - ExitRemainderToSurplus
+{{/isLegacy}}
         - MoveLoan
         - MoveQuoteToken
         - Pool
@@ -139,7 +150,7 @@ templates:
         - UpdateInterestRate
       abis:
         - name: ERC20Pool
-          file: ./abis/ERC20Pool.json
+          file: {{abiFile}}
         - name: PoolInfoUtils
           file: ./abis/PoolInfoUtils.json
         - name: PoolInfoUtilsMulticall
@@ -173,8 +184,20 @@ templates:
           handler: handleLoanCalled
         - event: LoanClosed(indexed address,indexed bytes32,bool)
           handler: handleLoanClosed
+{{#isLegacy}}
         - event: MarkQuoteForWithdrawal(indexed address,indexed uint256,uint256,uint256)
           handler: handleMarkQuoteForWithdrawal
+{{/isLegacy}}
+{{^isLegacy}}
+        - event: MarkForWithdrawal(indexed address,indexed uint256,indexed address,uint256,uint256)
+          handler: handleMarkForWithdrawal
+        - event: SetExitDelegates(indexed address,address[],bool)
+          handler: handleSetExitDelegates
+        - event: BucketBankruptcy(indexed uint256,uint256)
+          handler: handleBucketBankruptcy
+        - event: ExitRemainderToSurplus(indexed uint256,uint256)
+          handler: handleExitRemainderToSurplus
+{{/isLegacy}}
         - event: MoveLoan(indexed address,indexed bytes32,indexed bytes32,uint256,uint256,uint256,uint256)
           handler: handleMoveLoan
         - event: MoveQuoteToken(indexed address,indexed uint256,indexed uint256,uint256,uint256,uint256)
@@ -200,3 +223,4 @@ templates:
         - event: UpdateInterestRate(uint256,uint256)
           handler: handleUpdateInterestRate
       file: ./src/mappings/erc-20-pool.ts
+{{/poolTemplates}}

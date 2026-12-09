@@ -29,28 +29,31 @@ sha256() {
 }
 
 check() {
+  local directory=$1
+  shift
+  local lock="$directory/ajna-v3.lock.json"
   local failed=0
-  for contract in "${CONTRACTS[@]}"; do
-    local file="abis/${contract}.json"
+  for contract in "$@"; do
+    local file="${directory}/${contract}.json"
     local expected
-    expected=$(jq -r --arg file "${contract}.json" '.abis[$file] // empty' "$LOCK")
+    expected=$(jq -r --arg file "${contract}.json" '.abis[$file] // empty' "$lock")
     if [ ! -f "$file" ]; then
       echo "missing ${file}" >&2
       failed=1
     elif [ "$(sha256 "$file")" != "$expected" ]; then
-      echo "${file} does not match ${LOCK}" >&2
+      echo "${file} does not match ${lock}" >&2
       failed=1
     fi
   done
   if [ "$failed" -ne 0 ]; then
-    echo "Re-run ./scripts/copy-abis.sh <ajna-v3 checkout> so the ABIs and the recorded commit agree." >&2
     exit 1
   fi
-  echo "abis/ matches ajna-v3 $(jq -r '.commit' "$LOCK")"
+  echo "${directory}/ matches ajna-v3 $(jq -r '.commit' "$lock")"
 }
 
 if [ "$CHECKOUT" = "--check" ]; then
-  check
+  check abis "${CONTRACTS[@]}"
+  check abis/da4d2560 ERC20Pool
   exit 0
 fi
 
@@ -97,4 +100,5 @@ for contract in "${CONTRACTS[@]}"; do
 done
 mv "${staging}/lock.json" "$LOCK"
 
-check
+check abis "${CONTRACTS[@]}"
+check abis/da4d2560 ERC20Pool

@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/ajna-finance/ajna-v3",
+  "commit": "da4d2560b55df1927735493727ae90321971bcdd",
+  "srcTree": "df2401e251f771b9b56d51b0b1119b63848d2152",
+  "abis": {
+    "ERC20Pool.json": "5270672ee95d4bd83e6b1194d580dbce0a4b518201c3dc373ed667502c68f840"
+  }
+}

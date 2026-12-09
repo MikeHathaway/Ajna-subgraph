@@ -226,6 +226,24 @@ export class PoolLenderState {
 const LENDER_INFO_SIGNATURE = "lenderInfo(uint256,address):(uint256,uint256)"
 const LENDER_EXIT_SIGNATURE = "lenderExit(uint256,address):(bool,uint256,uint256,uint256,uint256,uint256,uint256)"
 
+export function mockEmptyBucketBalances(pool: Address, index: i32): void {
+  createMockedFunction(pool, "bucketInfo", "bucketInfo(uint256):(uint256,uint256,uint256)")
+    .withArgs([indexValue(index)])
+    .returns([uintValue(ZERO_BI), uintValue(ZERO_BI), uintValue(ZERO_BI)])
+  createMockedFunction(pool, "bucketExchangeRate", "bucketExchangeRate(uint256):(uint256)")
+    .withArgs([indexValue(index)])
+    .returns([uintValue(ONE_WAD_BI)])
+}
+
+export function mockBankruptQueueBounds(pool: Address, index: i32, tail: BigInt): void {
+  createMockedFunction(pool, "lenderExit", LENDER_EXIT_SIGNATURE)
+    .withArgs([indexValue(index), ethereum.Value.fromAddress(Address.zero())])
+    .returns([
+      ethereum.Value.fromBoolean(false), uintValue(ZERO_BI), uintValue(ZERO_BI), uintValue(tail),
+      uintValue(tail), uintValue(ZERO_BI), uintValue(ZERO_BI)
+    ])
+}
+
 function mockLenderPositionReverts(poolInfoUtils: Address, pool: Address, index: i32, lender: Address): void {
   createMockedFunction(poolInfoUtils, "lenderPosition", LENDER_POSITION_SIGNATURE)
     .withArgs([ethereum.Value.fromAddress(pool), indexValue(index), ethereum.Value.fromAddress(lender)])

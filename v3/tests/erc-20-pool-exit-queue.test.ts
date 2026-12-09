@@ -4,15 +4,22 @@ import { Address, BigInt } from "@graphprotocol/graph-ts"
 import {
   handleAddCollateral,
   handleAddQuoteToken,
+  handleBucketBankruptcy,
   handleDrawDebt,
   handleExitQueueFunded,
+  handleExitRemainderToSurplus,
   handleLoanCalled,
   handleLoanClosed,
+  handleMarkForWithdrawal,
   handleMarkQuoteForWithdrawal,
   handleRemoveCollateral,
   handleRemoveQuoteToken,
-  handleRepayDebt
+  handleRepayDebt,
+  handleSetExitDelegates
 } from "../src/mappings/erc-20-pool"
+import { handleMemorializePosition, handleMint } from "../src/mappings/position-manager"
+import { getPoolDelegateId } from "../src/utils/pool/borrower-delegates"
+import { createMemorializePositionEvent, createMintEvent, mockPositionInfo } from "./utils/position-manager-utils"
 import { Deployment, allDeployments } from "../src/utils/deployments"
 import { getBucketId } from "../src/utils/pool/bucket"
 import { getLendId } from "../src/utils/pool/lend"
@@ -22,14 +29,18 @@ import { createPool } from "./utils/erc-20-pool-factory-utils"
 import {
   createAddCollateralEvent,
   createAddQuoteTokenEvent,
+  createBucketBankruptcyEvent,
   createDrawDebtEvent,
   createExitQueueFundedEvent,
+  createExitRemainderToSurplusEvent,
   createLoanCalledEvent,
   createLoanClosedEvent,
+  createMarkForWithdrawalEvent,
   createMarkQuoteForWithdrawalEvent,
   createRemoveCollateralEvent,
   createRemoveQuoteTokenEvent,
-  createRepayDebtEvent
+  createRepayDebtEvent,
+  createSetExitDelegatesEvent
 } from "./utils/erc-20-pool-utils"
 import {
   BucketState,
@@ -37,7 +48,10 @@ import {
   LoanState,
   PoolSnapshot,
   markedLender,
+  mockBankruptQueueBounds,
   mockBucketInfo,
+  mockBucketInfoReverts,
+  mockEmptyBucketBalances,
   mockDeletedLoan,
   mockLender,
   mockLoan,
@@ -122,6 +136,111 @@ describe("ERC20Pool exit queue", () => {
 
   afterEach(() => {
     clearStore()
+  })
+
+  test("delegates can mark a lender's LP, and revocation removes only their approval", () => {
+    deposit1000()
+    const approve = createSetExitDelegatesEvent(POOL, 102, 0, LENDER, [BORROWER, OTHER_LENDER], true)
+    handleSetExitDelegates(approve)
+    const delegateId = getPoolDelegateId(POOL, LENDER, OTHER_LENDER).toHexString()
+    assert.fieldEquals("ExitDelegate", delegateId, "lender", LENDER.toHexString())
+    assert.fieldEquals("SetExitDelegates", eventEntityId(approve), "approved", "true")
+    mockLenderState(LENDER, markedLender(wad(1000), wad(1000), wad(1000), wad(0), blockTimestamp(101)))
+    const mark = createMarkForWithdrawalEvent(POOL, 102, 1, LENDER, INDEX, OTHER_LENDER, wad(1000), wad(0))
+    handleMarkForWithdrawal(mark)
+    assert.fieldEquals("MarkForWithdrawal", eventEntityId(mark), "lender", LENDER.toHexString())
+    assert.fieldEquals("MarkForWithdrawal", eventEntityId(mark), "marker", OTHER_LENDER.toHexString())
+    assert.fieldEquals("ExitQueuePlace", lendId(LENDER), "lpb", "1000")
+    handleSetExitDelegates(createSetExitDelegatesEvent(POOL, 102, 2, LENDER, [OTHER_LENDER], false))
+    assert.notInStore("ExitDelegate", delegateId)
+    assert.entityCount("ExitDelegate", 1)
+    assert.fieldEquals("Account", LENDER.toHexString(), "txCount", "4")
+  })
+
+  test("bankruptcy removes unmarked lender and NFT balances while funded claims survive", () => {
+    deposit1000()
+    const manager = deployment().positionManager
+    handleMint(createMintEvent(manager, 101, 1, OTHER_LENDER, POOL, 7))
+    mockPositionInfo(manager, 7, INDEX, wad(1), blockTimestamp(101))
+    handleMemorializePosition(createMemorializePositionEvent(manager, 101, 2, OTHER_LENDER, 7, [INDEX]))
+    assert.entityCount("PositionLend", 1)
+    mockLenderState(OTHER_LENDER, unmarkedLender(wad(10), wad(10), blockTimestamp(101)))
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 101, 3, OTHER_LENDER, INDEX, wad(10), wad(10)))
+    mockLenderState(LENDER, markedLender(wad(1000), wad(1000), wad(1000), wad(0), blockTimestamp(101)))
+    handleMarkForWithdrawal(createMarkForWithdrawalEvent(POOL, 102, 0, LENDER, INDEX, LENDER, wad(1000), wad(0)))
+    mockBucket(wad(0), wad(0), wad(0), wad(0))
+    mockPool(wad(0), wad(100))
+    mockLenderState(LENDER, markedLender(wad(1000), wad(0), wad(0), wad(100), blockTimestamp(101)))
+    handleExitQueueFunded(createExitQueueFundedEvent(POOL, 103, 0, INDEX, wad(100), wad(100), wad(0), wad(100)))
+    mockBankruptQueueBounds(POOL, INDEX, wad(1000))
+    const bankruptcy = createBucketBankruptcyEvent(POOL, 103, 1, INDEX, wad(910))
+    handleBucketBankruptcy(bankruptcy)
+    assert.fieldEquals("BucketBankruptcy", eventEntityId(bankruptcy), "lpForfeited", "910")
+    assert.fieldEquals("Bucket", bucketId(), "bankruptcyTime", blockTimestamp(103).toString())
+    assert.fieldEquals("Bucket", bucketId(), "queueHead", "1000")
+    assert.fieldEquals("Bucket", bucketId(), "escrowQuote", "100")
+    assert.notInStore("Lend", lendId(OTHER_LENDER))
+    assert.entityCount("PositionLend", 0)
+    assert.fieldEquals("Lend", lendId(LENDER), "liveLpb", "0")
+    assert.fieldEquals("Lend", lendId(LENDER), "fundedValueInQuote", "100")
+    assert.fieldEquals("ExitQueuePlace", lendId(LENDER), "lpb", "1000")
+    mockLenderState(LENDER, unmarkedLender(wad(0), wad(0), blockTimestamp(101)))
+    const claim = createRemoveQuoteTokenEvent(POOL, 104, 0, LENDER, INDEX, wad(100), wad(1000))
+    handleRemoveQuoteToken(claim)
+    assert.fieldEquals("RemoveQuoteToken", eventEntityId(claim), "isExitClaim", "true")
+    assert.fieldEquals("Bucket", bucketId(), "escrowQuote", "0")
+    assert.notInStore("ExitQueuePlace", lendId(LENDER))
+  })
+
+  test("bankruptcy before the mark log includes the new place in the head and classifies a later same-block claim", () => {
+    deposit1000()
+    mockBucket(wad(0), wad(0), wad(0), wad(0))
+    mockPool(wad(0), wad(0))
+    mockLenderState(LENDER, unmarkedLender(wad(0), wad(0), blockTimestamp(101)))
+    mockBankruptQueueBounds(POOL, INDEX, wad(1000))
+    handleBucketBankruptcy(createBucketBankruptcyEvent(POOL, 102, 0, INDEX, wad(1000)))
+    assert.fieldEquals("Bucket", bucketId(), "queueHead", "1000")
+    handleMarkForWithdrawal(createMarkForWithdrawalEvent(POOL, 102, 1, LENDER, INDEX, LENDER, wad(1000), wad(0)))
+    const dust = createRemoveQuoteTokenEvent(POOL, 102, 2, LENDER, INDEX, wad(0), wad(1000))
+    handleRemoveQuoteToken(dust)
+    assert.fieldEquals("RemoveQuoteToken", eventEntityId(dust), "isExitClaim", "true")
+    assert.fieldEquals("Bucket", bucketId(), "queueTail", "1000")
+    assert.notInStore("Lend", lendId(LENDER))
+    assert.notInStore("ExitQueuePlace", lendId(LENDER))
+  })
+
+  test("bankruptcy gets the empty bucket's exchange rate from the pool when the reader reverts", () => {
+    deposit1000()
+    const snapshot = new BucketState()
+    snapshot.deposit = wad(400)
+    snapshot.lp = wad(1000)
+    snapshot.exchangeRate = wadOf("0.4")
+    mockBucketInfo(deployment().poolInfoUtils, POOL, INDEX, snapshot)
+    handleRemoveQuoteToken(createRemoveQuoteTokenEvent(POOL, 102, 0, LENDER, INDEX, wad(600), wad(600)))
+    assert.fieldEquals("Bucket", bucketId(), "exchangeRate", "0.4")
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    mockEmptyBucketBalances(POOL, INDEX)
+    mockBankruptQueueBounds(POOL, INDEX, wad(0))
+    handleBucketBankruptcy(createBucketBankruptcyEvent(POOL, 103, 0, INDEX, wad(400)))
+    assert.fieldEquals("Bucket", bucketId(), "lpb", "0")
+    assert.fieldEquals("Bucket", bucketId(), "deposit", "0")
+    assert.fieldEquals("Bucket", bucketId(), "exchangeRate", "1")
+    assert.fieldEquals("Bucket", bucketId(), "updatedAtBlockNumber", "102")
+    assert.fieldEquals("Bucket", bucketId(), "bankruptcyTime", blockTimestamp(103).toString())
+  })
+
+  test("a quote fraction sent to surplus is recorded without increasing escrow or the pool action count", () => {
+    deposit1000()
+    mockBucket(wad(0), wad(0), wad(0), wad(0))
+    const snapshot = new PoolSnapshot()
+    snapshot.quoteSurplus = wadOf("0.0000001")
+    mockPoolSnapshot(deployment().poolInfoUtilsMulticall, POOL, snapshot)
+    const dust = createExitRemainderToSurplusEvent(POOL, 102, 0, INDEX, snapshot.quoteSurplus)
+    handleExitRemainderToSurplus(dust)
+    assert.fieldEquals("ExitRemainderToSurplus", eventEntityId(dust), "quote", "0.0000001")
+    assert.fieldEquals("Bucket", bucketId(), "escrowQuote", "0")
+    assert.fieldEquals("Pool", POOL.toHexString(), "quoteSurplus", "0.0000001")
+    assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "1")
   })
 
   test("MarkQuoteForWithdrawal gives each lender a place at the back of the queue", () => {

@@ -3,6 +3,7 @@ import { Address, log } from "@graphprotocol/graph-ts"
 import { Pool } from "../../generated/schema"
 import {
   FACTORIES,
+  LEGACY_POOLS,
   POOL_INFO_UTILS,
   POOL_INFO_UTILS_MULTICALL,
   POSITION_MANAGERS
@@ -16,7 +17,8 @@ export class Deployment {
     public factory: Address,
     public positionManager: Address,
     public poolInfoUtils: Address,
-    public poolInfoUtilsMulticall: Address
+    public poolInfoUtilsMulticall: Address,
+    public isLegacy: boolean
   ) {}
 }
 
@@ -25,7 +27,8 @@ function deploymentAt(i: i32): Deployment {
     Address.fromString(FACTORIES[i]),
     Address.fromString(POSITION_MANAGERS[i]),
     Address.fromString(POOL_INFO_UTILS[i]),
-    Address.fromString(POOL_INFO_UTILS_MULTICALL[i])
+    Address.fromString(POOL_INFO_UTILS_MULTICALL[i]),
+    LEGACY_POOLS[i]
   )
 }
 

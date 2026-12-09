@@ -89,7 +89,7 @@ describe("handlePoolCreated", () => {
     assert.fieldEquals("PoolCreated", poolCreatedId, "quoteToken", QUOTE.toHexString())
     assert.fieldEquals("PoolCreated", poolCreatedId, "blockNumber", "100")
 
-    assert.dataSourceExists("ERC20Pool", poolId)
+    assert.dataSourceExists(deployment.isLegacy ? "ERC20PoolLegacy" : "ERC20Pool", poolId)
   })
 
   test("gives each configured factory its own loan term and reads its pools through its own readers", () => {
@@ -115,7 +115,7 @@ describe("handlePoolCreated", () => {
       assert.fieldEquals("Pool", pool.toHexString(), "factory", deployment.factory.toHexString())
       assert.fieldEquals("Pool", pool.toHexString(), "loanTerm", loanTerm)
       assert.fieldEquals("Pool", pool.toHexString(), "poolSize", (i + 1).toString())
-      assert.dataSourceExists("ERC20Pool", pool.toHexString())
+      assert.dataSourceExists(deployment.isLegacy ? "ERC20PoolLegacy" : "ERC20Pool", pool.toHexString())
     }
 
     assert.entityCount("PoolFactory", deployments.length)
@@ -199,7 +199,7 @@ describe("handlePoolCreated", () => {
     assert.fieldEquals("Pool", pool.toHexString(), "borrowRate", "0")
     // zero marks a pool that has never been read
     assert.fieldEquals("Pool", pool.toHexString(), "updatedAtBlockNumber", "0")
-    assert.dataSourceExists("ERC20Pool", pool.toHexString())
+    assert.dataSourceExists(deployment.isLegacy ? "ERC20PoolLegacy" : "ERC20Pool", pool.toHexString())
   })
 
   // Anyone can deploy a pool for any token. What such a token answers must never stop the handler:
@@ -224,7 +224,7 @@ describe("handlePoolCreated", () => {
     assert.fieldEquals("Token", liar.toHexString(), "decimals", "0")
     assert.fieldEquals("Token", sixDecimals.toHexString(), "decimals", "6")
     assert.fieldEquals("Pool", pool.toHexString(), "collateralToken", liar.toHexString())
-    assert.dataSourceExists("ERC20Pool", pool.toHexString())
+    assert.dataSourceExists(deployment.isLegacy ? "ERC20PoolLegacy" : "ERC20Pool", pool.toHexString())
   })
 
   test("reads every scale the factory can give a pool as its decimals", () => {

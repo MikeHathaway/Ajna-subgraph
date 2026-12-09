@@ -135,16 +135,16 @@ type Bucket @entity(immutable: false) {
   # A lender who marks their LP for withdrawal takes a place on the bucket's exit queue. Quote and
   # collateral that reach the bucket fund the places in the order they were marked: the funded LP
   # leaves the bucket, and what paid for it waits in escrow for the lender to claim. Positions on
-  # the queue are measured in LP. These four fields follow the pool's events, which give them exactly.
+  # the queue are measured in LP. On bankruptcy the pool supplies the final head and tail.
+  bankruptcyTime: BigInt!        # most recent bankruptcy timestamp, or zero
   queueHead: BigDecimal!         # LP the queue has funded or given up so far
   queueTail: BigDecimal!         # LP marked so far; queueTail - queueHead is marked LP still waiting in the bucket
   escrowQuote: BigDecimal!       # quote escrowed for funded places, not yet claimed
   escrowCollateral: BigDecimal!  # collateral escrowed for funded places, not yet claimed
   exitQueuePlaces: [ExitQueuePlace!]! @derivedFrom(field: "bucket")
 
-  # Block at which the fields above the exit queue were read. 0 if the reader contract could not
-  # be read yet: price, deposit, collateral, lpb and exchangeRate are then 0 as well. t0debt alone
-  # is read at every event.
+  # Last successful full bucket read, or 0 before the first. The pool also supplies t0debt
+  # during a reader failure and supplies deposit, collateral, lpb and exchangeRate on bankruptcy.
   updatedAtBlockNumber: BigInt!
   updatedAtTimestamp: BigInt!
 }
@@ -177,7 +177,7 @@ type Lend @entity(immutable: false) {
 }
 
 # A marked lender's place on a bucket's exit queue. It exists from the lender's
-# MarkQuoteForWithdrawal until their claims have redeemed all of its LP, and has the same id as
+# mark for withdrawal until their claims have redeemed all of its LP, and has the same id as
 # the lender's Lend. It follows the pool's events, so unlike a Lend it is exact after every event.
 #
 # The place covers the queue from queueStart to queueStart + lpb. The part of it below the
@@ -206,7 +206,7 @@ enum LoanStatus {
 
 # A borrower can hold any number of loans in a pool. Each is drawn from a single bucket and has
 # its own collateral, debt and expiry. A loan never takes on more debt and never changes bucket:
-# moving or improving a loan opens a new one. Loans are kept after they close.
+# moving its debt, improving the loan or renewing it opens a new one. Loans are kept after they close.
 #
 # A loan with debt can be called by anyone once the block timestamp is past its expiry, or while
 # its collateral at the bucket price is worth less than 1.05 times its debt.
@@ -284,6 +284,14 @@ type BorrowerDelegate @entity(immutable: false) {
   id: Bytes!                # $poolAddress + '|' + $borrower + '|' + $delegate
   pool: Pool!
   borrower: Bytes!
+  delegate: Bytes!
+}
+
+# A delegate approved to mark this lender's LP for exit in a pool.
+type ExitDelegate @entity(immutable: false) {
+  id: Bytes!                # $poolAddress + '|' + $lender + '|' + $delegate
+  pool: Pool!
+  lender: Bytes!
   delegate: Bytes!
 }
 
@@ -469,6 +477,54 @@ type MarkQuoteForWithdrawal @entity(immutable: true) {
   index: Int!
   lp: BigDecimal!           # LP placed on the queue
   queueStart: BigDecimal!   # where the place starts on the queue, in LP
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+# A lender or their approved exit delegate placed the lender's LP on the queue.
+type MarkForWithdrawal @entity(immutable: true) {
+  id: Bytes!
+  pool: Pool!
+  bucket: Bucket!
+  lender: Bytes!
+  marker: Bytes!
+  index: Int!
+  lp: BigDecimal!
+  queueStart: BigDecimal!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+type SetExitDelegates @entity(immutable: true) {
+  id: Bytes!
+  pool: Pool!
+  lender: Bytes!
+  delegates: [Bytes!]!
+  approved: Boolean!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+type BucketBankruptcy @entity(immutable: true) {
+  id: Bytes!
+  pool: Pool!
+  bucket: Bucket!
+  index: Int!
+  lpForfeited: BigDecimal!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+type ExitRemainderToSurplus @entity(immutable: true) {
+  id: Bytes!
+  pool: Pool!
+  bucket: Bucket!
+  index: Int!
+  quote: BigDecimal!
   blockNumber: BigInt!
   blockTimestamp: BigInt!
   transactionHash: Bytes!

@@ -1,17 +1,21 @@
-import { Address, Bytes, ethereum, log } from "@graphprotocol/graph-ts"
+import { Address, BigInt, Bytes, ethereum, log, store } from "@graphprotocol/graph-ts"
 
 import {
   AddCollateral,
   AddQuoteToken,
   Bucket,
+  BucketBankruptcy,
   DrawDebt,
+  ExitDelegate,
   ExitQueueFunded,
+  ExitRemainderToSurplus,
   Flashloan,
   ImproveLoan,
   InterestUpdateFailure,
   Loan,
   LoanCalled,
   LoanClosed,
+  MarkForWithdrawal,
   MarkQuoteForWithdrawal,
   MoveLoan,
   MoveQuoteToken,
@@ -20,6 +24,7 @@ import {
   RemoveQuoteToken,
   RepayDebt,
   SetBorrowerDelegates,
+  SetExitDelegates,
   Token,
   TransferLP,
   UpdateInterestRate
@@ -28,9 +33,12 @@ import {
   AddCollateral as AddCollateralEvent,
   AddQuoteToken as AddQuoteTokenEvent,
   ApproveLPTransferors as ApproveLPTransferorsEvent,
+  BucketBankruptcy as BucketBankruptcyEvent,
   DecreaseLPAllowance as DecreaseLPAllowanceEvent,
   DrawDebt as DrawDebtEvent,
+  ERC20Pool,
   ExitQueueFunded as ExitQueueFundedEvent,
+  ExitRemainderToSurplus as ExitRemainderToSurplusEvent,
   Flashloan as FlashloanEvent,
   ImproveLoan as ImproveLoanEvent,
   IncreaseLPAllowance as IncreaseLPAllowanceEvent,
@@ -39,7 +47,7 @@ import {
   KickQuoteSurplusAuction as KickQuoteSurplusAuctionEvent,
   LoanCalled as LoanCalledEvent,
   LoanClosed as LoanClosedEvent,
-  MarkQuoteForWithdrawal as MarkQuoteForWithdrawalEvent,
+  MarkForWithdrawal as MarkForWithdrawalEvent,
   MoveLoan as MoveLoanEvent,
   MoveQuoteToken as MoveQuoteTokenEvent,
   RemoveCollateral as RemoveCollateralEvent,
@@ -48,16 +56,18 @@ import {
   RevokeLPAllowance as RevokeLPAllowanceEvent,
   RevokeLPTransferors as RevokeLPTransferorsEvent,
   SetBorrowerDelegates as SetBorrowerDelegatesEvent,
+  SetExitDelegates as SetExitDelegatesEvent,
   TakeCollateralSurplus as TakeCollateralSurplusEvent,
   TakeQuoteSurplus as TakeQuoteSurplusEvent,
   TransferLP as TransferLPEvent,
   UpdateInterestRate as UpdateInterestRateEvent
 } from "../../generated/templates/ERC20Pool/ERC20Pool"
+import { MarkQuoteForWithdrawal as MarkQuoteForWithdrawalEvent } from "../../generated/templates/ERC20PoolLegacy/ERC20Pool"
 
 import { incrementAccountTxCount } from "../utils/account"
 import { ONE_BI } from "../utils/constants"
 import { bigIntArrayToIntArray, decimalToWad, eventId, tokenAmountToDecimal, wadToDecimal } from "../utils/convert"
-import { setBorrowerDelegates } from "../utils/pool/borrower-delegates"
+import { getPoolDelegateId, setBorrowerDelegates } from "../utils/pool/borrower-delegates"
 import { updateBucket } from "../utils/pool/bucket"
 import {
   claimCollateralFromExitQueue,
@@ -228,15 +238,11 @@ export function handleRemoveQuoteToken(event: RemoveQuoteTokenEvent): void {
 // redeemed all of it they cannot add, move or transfer LP in this bucket, and their removals
 // are claims from escrow.
 export function handleMarkQuoteForWithdrawal(event: MarkQuoteForWithdrawalEvent): void {
-  const pool = loadPool(event.address)
   const index = event.params.index.toI32()
-  recordLenderAction(event, pool, event.params.lender)
-  const bucket = refreshLend(event, pool, index, event.params.lender)
-  openExitQueuePlace(pool, bucket, event.params.lender, event.params.lp, event.params.queueStart, event.block)
-  bucket.save()
+  const bucket = markLenderForWithdrawal(event, event.params.lender, index, event.params.lp, event.params.queueStart)
 
   const mark = new MarkQuoteForWithdrawal(eventId(event))
-  mark.pool = pool.id
+  mark.pool = bucket.pool
   mark.bucket = bucket.id
   mark.lender = event.params.lender
   mark.index = index
@@ -247,6 +253,140 @@ export function handleMarkQuoteForWithdrawal(event: MarkQuoteForWithdrawalEvent)
   mark.blockTimestamp = event.block.timestamp
   mark.transactionHash = event.transaction.hash
   mark.save()
+}
+
+function markLenderForWithdrawal(
+  event: ethereum.Event,
+  lender: Address,
+  index: i32,
+  lp: BigInt,
+  queueStart: BigInt
+): Bucket {
+  const pool = loadPool(event.address)
+  recordLenderAction(event, pool, lender)
+  const bucket = refreshLend(event, pool, index, lender)
+  openExitQueuePlace(pool, bucket, lender, lp, queueStart, event.block)
+  bucket.save()
+  return bucket
+}
+
+export function handleMarkForWithdrawal(event: MarkForWithdrawalEvent): void {
+  const index = event.params.index.toI32()
+  const bucket = markLenderForWithdrawal(event, event.params.lender, index, event.params.lp, event.params.queueStart)
+  const mark = new MarkForWithdrawal(eventId(event))
+  mark.pool = bucket.pool
+  mark.bucket = bucket.id
+  mark.lender = event.params.lender
+  mark.marker = event.params.marker
+  mark.index = index
+  mark.lp = wadToDecimal(event.params.lp)
+  mark.queueStart = wadToDecimal(event.params.queueStart)
+  mark.blockNumber = event.block.number
+  mark.blockTimestamp = event.block.timestamp
+  mark.transactionHash = event.transaction.hash
+  mark.save()
+}
+
+export function handleSetExitDelegates(event: SetExitDelegatesEvent): void {
+  const pool = loadPool(event.address)
+  recordLPManagement(pool, event.params.lender)
+  const delegates: Bytes[] = []
+  for (let i = 0; i < event.params.delegates.length; i++) {
+    const address = event.params.delegates[i]
+    delegates.push(address)
+    const id = getPoolDelegateId(pool.id, event.params.lender, address)
+    if (event.params.approved) {
+      const approval = new ExitDelegate(id)
+      approval.pool = pool.id
+      approval.lender = event.params.lender
+      approval.delegate = address
+      approval.save()
+    } else {
+      store.remove("ExitDelegate", id.toHexString())
+    }
+  }
+  const change = new SetExitDelegates(eventId(event))
+  change.pool = pool.id
+  change.lender = event.params.lender
+  change.delegates = delegates
+  change.approved = event.params.approved
+  change.blockNumber = event.block.number
+  change.blockTimestamp = event.block.timestamp
+  change.transactionHash = event.transaction.hash
+  change.save()
+}
+
+// An empty bucket forfeits unmarked LP and gives up the unfunded line. Marked lenders
+// can still claim from escrow, including a zero-value claim that clears the mark.
+export function handleBucketBankruptcy(event: BucketBankruptcyEvent): void {
+  const pool = loadPool(event.address)
+  updatePool(pool, event.block)
+  pool.save()
+  const index = event.params.index.toI32()
+  const bucket = updateBucket(pool, index, event.block)
+  bucket.bankruptcyTime = event.block.timestamp
+  const contract = ERC20Pool.bind(event.address)
+  // Keep a successful end-of-block read. If the external reader is unavailable,
+  // the pool itself exposes the post-bankruptcy LP, assets, and exchange rate.
+  // updateBucket already read t0 debt; its timestamp still dates the last full reader snapshot.
+  if (!bucket.updatedAtBlockNumber.equals(event.block.number)) {
+    const balances = contract.bucketInfo(event.params.index)
+    bucket.lpb = wadToDecimal(balances.value0)
+    bucket.collateral = wadToDecimal(balances.value1)
+    bucket.deposit = wadToDecimal(balances.value2)
+    bucket.exchangeRate = wadToDecimal(contract.bucketExchangeRate(event.params.index))
+  }
+  // Bankruptcy may precede the mark that extended the tail. The pool prevents new LP in
+  // this bucket for the rest of this timestamp, so its end-of-block queue bounds are exact.
+  const queue = contract.lenderExit(event.params.index, Address.zero())
+  bucket.queueHead = wadToDecimal(queue.getQueueHead_())
+  bucket.queueTail = wadToDecimal(queue.getQueueTail_())
+  bucket.save()
+
+  const lends = bucket.lends.load()
+  for (let i = 0; i < lends.length; i++) {
+    const lend = lends[i]
+    // A preceding event in this block already read the final balance, including later claims.
+    if (lend.updatedAtBlockNumber.equals(event.block.number)) continue
+    if (lend.marked) {
+      updateLend(pool, bucket, Address.fromBytes(lend.lender), event.block)
+    } else {
+      store.remove("Lend", lend.id.toHexString())
+    }
+  }
+  const positions = bucket.positionLends.load()
+  for (let i = 0; i < positions.length; i++) {
+    const lend = positions[i]
+    if (!lend.updatedAtBlockNumber.equals(event.block.number)) store.remove("PositionLend", lend.id.toHexString())
+  }
+
+  const bankruptcy = new BucketBankruptcy(eventId(event))
+  bankruptcy.pool = pool.id
+  bankruptcy.bucket = bucket.id
+  bankruptcy.index = index
+  bankruptcy.lpForfeited = wadToDecimal(event.params.lpForfeited)
+  bankruptcy.blockNumber = event.block.number
+  bankruptcy.blockTimestamp = event.block.timestamp
+  bankruptcy.transactionHash = event.transaction.hash
+  bankruptcy.save()
+}
+
+// This quote leaves the deposit and joins surplus. It never enters the exit escrow.
+export function handleExitRemainderToSurplus(event: ExitRemainderToSurplusEvent): void {
+  const pool = loadPool(event.address)
+  updatePool(pool, event.block)
+  pool.save()
+  const index = event.params.index.toI32()
+  const bucket = updateBucket(pool, index, event.block)
+  const remainder = new ExitRemainderToSurplus(eventId(event))
+  remainder.pool = pool.id
+  remainder.bucket = bucket.id
+  remainder.index = index
+  remainder.quote = wadToDecimal(event.params.quote)
+  remainder.blockNumber = event.block.number
+  remainder.blockTimestamp = event.block.timestamp
+  remainder.transactionHash = event.transaction.hash
+  remainder.save()
 }
 
 // The front of a bucket's queue was funded, or given up. Emitted inside the call that brought
@@ -443,7 +583,7 @@ export function handleRepayDebt(event: RepayDebtEvent): void {
   repayDebt.save()
 }
 
-// Debt only ever moves into a loan opened by the move, in another bucket; collateral alone can
+// Debt moves into a fresh loan, in the same bucket on renewal; collateral alone can
 // move into a loan the borrower already has. The pool's debt and pledged collateral do not change.
 export function handleMoveLoan(event: MoveLoanEvent): void {
   const pool = loadPool(event.address)

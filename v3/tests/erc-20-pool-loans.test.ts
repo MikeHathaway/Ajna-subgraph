@@ -12,7 +12,7 @@ import {
 } from "../src/mappings/erc-20-pool"
 import { Loan } from "../generated/schema"
 import { Deployment, allDeployments } from "../src/utils/deployments"
-import { getBorrowerDelegateId } from "../src/utils/pool/borrower-delegates"
+import { getPoolDelegateId } from "../src/utils/pool/borrower-delegates"
 import { getBucketId } from "../src/utils/pool/bucket"
 import { getLoanEntityId, loanBorrower, loanCounter } from "../src/utils/pool/loan"
 import { THIRTY_DAYS, blockTimestamp, eventEntityId, loanId, testAddress, wad, wadOf } from "./utils/common"
@@ -440,6 +440,25 @@ describe("ERC20Pool loan events", () => {
     assert.fieldEquals("Pool", POOL.toHexString(), "loansCount", "2")
   })
 
+  test("renewLoan replaces the loan in its original bucket and starts its new term", () => {
+    openLoan1()
+    mockDeletedLoan(POOL, LOAN_1)
+    mockLoan(POOL, LOAN_2, BORROWER, liveLoan(wad(1000), wad(20), wadOf("52.5"), INDEX, 102))
+    const move = createMoveLoanEvent(POOL, 102, 0, BORROWER, LOAN_1, LOAN_2, INDEX, INDEX, wad(1000), wad(20))
+    handleMoveLoan(move)
+    handleLoanClosed(createLoanClosedEvent(POOL, 102, 1, BORROWER, LOAN_1, true))
+    const from = loanEntityId(POOL, LOAN_1)
+    const to = loanEntityId(POOL, LOAN_2)
+    assert.fieldEquals("Loan", from, "status", "Closed")
+    assert.fieldEquals("Loan", to, "status", "Active")
+    assert.fieldEquals("Loan", to, "movedFrom", from)
+    assert.fieldEquals("Loan", to, "expiry", expiryOf(102).toString())
+    assert.fieldEquals("MoveLoan", eventEntityId(move), "fromBucket", bucketId(INDEX))
+    assert.fieldEquals("MoveLoan", eventEntityId(move), "toBucket", bucketId(INDEX))
+    assert.fieldEquals("Pool", POOL.toHexString(), "loansCount", "1")
+    assert.fieldEquals("Pool", POOL.toHexString(), "pledgedCollateral", "20")
+  })
+
   test("improveLoan: MoveLoan, LoanClosed, then ImproveLoan move the whole loan to a new one", () => {
     openLoan1()
 
@@ -628,8 +647,8 @@ describe("ERC20Pool loan events", () => {
   test("SetBorrowerDelegates approves and revokes delegates", () => {
     const first = testAddress(0xd001)
     const second = testAddress(0xd002)
-    const firstId = getBorrowerDelegateId(POOL, BORROWER, first).toHexString()
-    const secondId = getBorrowerDelegateId(POOL, BORROWER, second).toHexString()
+    const firstId = getPoolDelegateId(POOL, BORROWER, first).toHexString()
+    const secondId = getPoolDelegateId(POOL, BORROWER, second).toHexString()
 
     const approve = createSetBorrowerDelegatesEvent(POOL, 101, 0, BORROWER, [first, second], true)
     handleSetBorrowerDelegates(approve)
@@ -673,10 +692,10 @@ describe("ERC20Pool loan events", () => {
     handleSetBorrowerDelegates(createSetBorrowerDelegatesEvent(POOL, 101, 1, otherBorrower, [delegate], true))
     handleSetBorrowerDelegates(createSetBorrowerDelegatesEvent(POOL, 102, 0, BORROWER, [delegate], false))
 
-    assert.notInStore("BorrowerDelegate", getBorrowerDelegateId(POOL, BORROWER, delegate).toHexString())
+    assert.notInStore("BorrowerDelegate", getPoolDelegateId(POOL, BORROWER, delegate).toHexString())
     assert.fieldEquals(
       "BorrowerDelegate",
-      getBorrowerDelegateId(POOL, otherBorrower, delegate).toHexString(),
+      getPoolDelegateId(POOL, otherBorrower, delegate).toHexString(),
       "borrower",
       otherBorrower.toHexString()
     )

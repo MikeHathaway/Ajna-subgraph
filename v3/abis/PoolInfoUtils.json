@@ -171,6 +171,55 @@
   },
   {
     "type": "function",
+    "name": "bucketLoansStatus",
+    "inputs": [
+      {
+        "name": "ajnaPool_",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "index_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "loanIds_",
+        "type": "bytes32[]",
+        "internalType": "bytes32[]"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "listedT0Debt_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "bucketT0Debt_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "debt_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "lenderShortfallUpperBound_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "callableLoans_",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "bucketUtilization",
     "inputs": [
       {
@@ -833,6 +882,40 @@
     "stateMutability": "view"
   },
   {
+    "type": "function",
+    "name": "renewLoanPreview",
+    "inputs": [
+      {
+        "name": "ajnaPool_",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "loanId_",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "renewable_",
+        "type": "bool",
+        "internalType": "bool"
+      },
+      {
+        "name": "debt_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "repayFirst_",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
     "type": "error",
     "name": "BucketIndexOutOfBounds",
     "inputs": []
@@ -840,6 +923,16 @@
   {
     "type": "error",
     "name": "BucketPriceOutOfBounds",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "InvalidIndex",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "LoanIdsNotStrictlyIncreasing",
     "inputs": []
   },
   {
