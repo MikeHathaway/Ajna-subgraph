@@ -88,6 +88,29 @@ function normalized(value) {
   return /^-?\d+\.\d+$/.test(text) ? text.replace(/0+$/, "").replace(/\.$/, "") : text
 }
 
+// decodedEvents supplies logs in chain order, including multiple rate updates in one block.
+function latestRateUpdates(events) {
+  const updates = new Map()
+  for (const event of events) {
+    if (event.name === "UpdateInterestRate") updates.set(event.address, event)
+  }
+  return updates
+}
+
+async function poolRates(chain, pool, snapshotBlock, lastUpdate) {
+  let borrowRate = 0n, rateAtTarget = 0n, utilization = 0n
+  let rateBlock = snapshotBlock
+  if (snapshotBlock > 0) {
+    ;[borrowRate, , rateAtTarget] = await chain.call(pool, "interestState", [], snapshotBlock)
+    ;[utilization] = await chain.call(pool, "utilization", [], snapshotBlock)
+  }
+  if (lastUpdate && lastUpdate.block > snapshotBlock) {
+    borrowRate = lastUpdate.args.newRate
+    rateBlock = lastUpdate.block
+  }
+  return { borrowRate, rateAtTarget, utilization, lendRate: wmul(wmul(borrowRate, LENDER_SHARE), utilization), rateBlock }
+}
+
 async function main() {
   const url = process.argv[2]
   const configFile = process.argv[3]
@@ -207,6 +230,7 @@ async function main() {
 
   const at = `block: { number: ${head} }`
   const events = await decodedEvents(chain, scenario)
+  const rateUpdates = latestRateUpdates(events)
   // the graph-node indexes the scenario's own addresses, so nothing is renamed
   const checks = await expectations(chain, scenario, events, (address) => address.toLowerCase())
   await run(checks, at)
@@ -240,15 +264,16 @@ async function main() {
   for (const pool of pools) {
     deploymentOf[pool.id] = scenario.deployments.find((deployment) => deployment.factory.address === pool.factory.id)
     const block = Number(pool.updatedAtBlockNumber)
+    const what = (name, atBlock = block) => `Pool ${pool.id} ${name} at block ${atBlock}`
+    const rates = await poolRates(chain, poolAt(pool.id), block, rateUpdates.get(pool.id))
+    same(what("borrowRate", rates.rateBlock), pool.borrowRate, decimal(rates.borrowRate))
+    same(what("lendRate", rates.rateBlock), pool.lendRate, decimal(rates.lendRate))
     if (block === 0) {
       unread += 1
       continue
     }
-    const what = (name) => `Pool ${pool.id} ${name} at block ${block}`
     const info = infoOf(pool.id)
     const [poolSize, inflator] = await chain.call(info, "poolLoansInfo", [pool.id], block)
-    const [rate, , rateAtTarget] = await chain.call(poolAt(pool.id), "interestState", [], block)
-    const [utilization] = await chain.call(poolAt(pool.id), "utilization", [], block)
     const [debt] = await chain.call(poolAt(pool.id), "debtInfo", [], block)
     const [escrowed] = await chain.call(poolAt(pool.id), "escrowedQuote", [], block)
     const [available] = await chain.call(info, "availableQuoteTokenAmount", [pool.id], block)
@@ -263,10 +288,8 @@ async function main() {
     same(what("poolSize"), pool.poolSize, decimal(poolSize))
     same(what("inflator"), pool.inflator, decimal(inflator))
     same(what("debt"), pool.debt, decimal(debt))
-    same(what("borrowRate"), pool.borrowRate, decimal(rate))
-    same(what("rateAtTarget"), pool.rateAtTarget, decimal(rateAtTarget))
-    same(what("utilization"), pool.utilization, decimal(utilization))
-    same(what("lendRate"), pool.lendRate, decimal(wmul(wmul(rate, LENDER_SHARE), utilization)))
+    same(what("rateAtTarget"), pool.rateAtTarget, decimal(rates.rateAtTarget))
+    same(what("utilization"), pool.utilization, decimal(rates.utilization))
     same(what("quoteTokenBalance"), pool.quoteTokenBalance, decimal(await balance(pool.quoteToken, "quoteTokenScale")))
     same(what("collateralBalance"), pool.collateralBalance, decimal(await balance(pool.collateralToken, "collateralScale")))
     same(what("escrowedQuote"), pool.escrowedQuote, decimal(escrowed))
@@ -310,7 +333,7 @@ async function main() {
   )).map((row) => row.id))
   for (const lend of await all(
     "Lend",
-    `id pool { id } bucketIndex lender updatedAtBlockNumber lpb lpbValueInQuote depositTime marked liveLpb fundedValueInQuote`,
+    `id pool { id } bucketIndex lender updatedAtBlockNumber lpb lpbValueInQuote quoteValueSource depositTime marked liveLpb fundedValueInQuote`,
     at
   )) {
     const block = Number(lend.updatedAtBlockNumber)
@@ -324,11 +347,13 @@ async function main() {
 
     let marked, liveLp, liveWorth, fundedWorth
     let byReader = null
+    const reader = infoOf(lend.pool.id)
     try {
-      byReader = await chain.call(infoOf(lend.pool.id), "lenderPosition", position, block)
+      byReader = await chain.call(reader, "lenderPosition", position, block)
     } catch (error) {
-      // no reader in that block, or one that reverts
+      if (error.code !== "CALL_EXCEPTION" && !/revert|out of gas|invalid opcode/i.test(error.message)) throw error
     }
+    same(what("quoteValueSource"), lend.quoteValueSource, byReader === null ? pool.address : reader.address)
     if (byReader === null) {
       // The reader could not be read in that block, so the mapping took the pool's own record:
       // the LP the queue has funded from the lender's place on it, and the rest at the exchange
@@ -474,7 +499,11 @@ async function main() {
   if (failures.length !== 0) process.exit(1)
 }
 
-main().catch((error) => {
-  console.error(`reconcile: ${error.message}`)
-  process.exit(1)
-})
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(`reconcile: ${error.message}`)
+    process.exit(1)
+  })
+}
+
+module.exports = { latestRateUpdates, poolRates }

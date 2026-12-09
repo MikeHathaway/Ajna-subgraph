@@ -33,8 +33,6 @@ const TOKEN = SOURCES.token.iface
 const ZERO_ADDRESS = "0x" + "00".repeat(20)
 const ZERO_HASH = "0x" + "00".repeat(32)
 const WAD = 10n ** 18n
-// graph-node keeps this many significant digits of a BigDecimal
-const SIGNIFICANT_DIGITS = 34
 
 const utf8 = (text) => Buffer.from(text, "utf8").toString("hex")
 const lower = (address) => address.toLowerCase()
@@ -42,21 +40,6 @@ const abs = (value) => (value < 0n ? -value : value)
 
 // what a number of funding votes costs: Maths.wpow(votes, 2) in the fund
 const squared = (votes) => (votes * votes + WAD / 2n) / WAD
-
-// A WAD as the subgraph stores it: a BigDecimal, which keeps 34 significant digits and rounds
-// the rest half up. Funding voting power is a number of votes squared and can be longer.
-function wadDecimal(value) {
-  const digits = abs(value).toString()
-  if (value < 0n) {
-    // a negative number is not rounded at the same digit, and none here is ever that long
-    if (digits.length > SIGNIFICANT_DIGITS) throw new Error(`${value} is negative and has more digits than a BigDecimal keeps`)
-    return "-" + decimal(-value)
-  }
-  if (digits.length <= SIGNIFICANT_DIGITS) return decimal(value)
-  const dropped = digits.length - SIGNIFICANT_DIGITS
-  const unit = 10n ** BigInt(dropped)
-  return decimal(((value + unit / 2n) / unit) * unit)
-}
 
 // entity ids, as the mappings build them
 const periodId = (distributionId) => {
@@ -268,7 +251,7 @@ async function grantExpectations(chain, grants, events, headBlock, kinds = KINDS
     field("Proposal", id, "distribution", periodId(period))
     field("Proposal", id, "executed", executed)
     field("Proposal", id, "screeningVotesReceived", decimal(screeningVotes))
-    field("Proposal", id, "fundingVotesReceived", wadDecimal(fundingVotes))
+    field("Proposal", id, "fundingVotesReceived", decimal(fundingVotes))
     field("Proposal", id, "totalTokensRequested", decimal(tokensRequested))
 
     proposal.calldatas.forEach((calldata, index) => {
@@ -311,7 +294,7 @@ async function grantExpectations(chain, grants, events, headBlock, kinds = KINDS
   }
   for (const [proposalId, proposal] of proposals) {
     field("Proposal", proposalEntityId(proposalId), "fundingVotesPositive", decimal(proposal.for))
-    field("Proposal", proposalEntityId(proposalId), "fundingVotesNegative", wadDecimal(-proposal.against))
+    field("Proposal", proposalEntityId(proposalId), "fundingVotesNegative", decimal(-proposal.against))
   }
   for (const [key, total] of screeningVotes) {
     const [period, proposal, voter] = key.split("|")
@@ -349,8 +332,8 @@ async function grantExpectations(chain, grants, events, headBlock, kinds = KINDS
       field("DistributionPeriodVote", id, "distribution", periodId(number))
       field("DistributionPeriodVote", id, "screeningVotingPower", decimal(screeningPower))
       field("DistributionPeriodVote", id, "screeningVotesCast", decimal(screeningVotesCast))
-      field("DistributionPeriodVote", id, "fundingVotingPower", wadDecimal(power))
-      field("DistributionPeriodVote", id, "fundingRemainingVotingPower", wadDecimal(remaining))
+      field("DistributionPeriodVote", id, "fundingVotingPower", decimal(power))
+      field("DistributionPeriodVote", id, "fundingRemainingVotingPower", decimal(remaining))
       field("DistributionPeriodVote", id, "hasClaimedReward", claimed)
       field("DistributionPeriodVote", id, "rewardClaimed", claimed ? decimal(reward) : "0")
       field("DistributionPeriodVote", id, "updatedAtBlockNumber", lastFundingVote.get(`${number}|${voter}`) || 0)
@@ -360,8 +343,8 @@ async function grantExpectations(chain, grants, events, headBlock, kinds = KINDS
       for (const [proposalId, votesUsed] of fundingVotes) {
         const voteId = stageVoteId("funding", proposalId, voter, number)
         field("FundingVote", voteId, "totalVotesCastWad", votesUsed)
-        field("FundingVote", voteId, "totalVotesCast", wadDecimal(votesUsed))
-        field("FundingVote", voteId, "votingPowerUsed", wadDecimal(squared(abs(votesUsed))))
+        field("FundingVote", voteId, "totalVotesCast", decimal(votesUsed))
+        field("FundingVote", voteId, "votingPowerUsed", decimal(squared(abs(votesUsed))))
         field("FundingVote", voteId, "distributionPeriodVote", id)
         field("FundingVote", voteId, "proposal", proposalEntityId(proposalId))
         cost += squared(abs(votesUsed))
@@ -389,7 +372,7 @@ async function grantExpectations(chain, grants, events, headBlock, kinds = KINDS
     field("DistributionPeriod", id, "topSlate", period.slateHash === ZERO_HASH ? null : period.slateHash)
     field("DistributionPeriod", id, "screeningVotesCast", decimal(screeningCast))
     field("DistributionPeriod", id, "fundingVotePowerUsedWad", powerUsed)
-    field("DistributionPeriod", id, "fundingVotePowerUsed", wadDecimal(powerUsed))
+    field("DistributionPeriod", id, "fundingVotePowerUsed", decimal(powerUsed))
     field("DistributionPeriod", id, "delegationRewardsClaimed", decimal(claimedHere))
     field("DistributionPeriod", id, "totalTokensDistributed", decimal(distributed))
   }
@@ -408,7 +391,7 @@ async function grantExpectations(chain, grants, events, headBlock, kinds = KINDS
     field("FundedSlate", slate.hash, "distribution", periodId(slate.period))
     field("FundedSlate", slate.hash, "proposals", `[${ids.map(proposalEntityId).join(", ")}]`)
     field("FundedSlate", slate.hash, "totalTokensRequested", decimal(inSlate.reduce((sum, proposal) => sum + proposal.tokensRequested, 0n)))
-    field("FundedSlate", slate.hash, "totalFundingVotesReceived", wadDecimal(inSlate.reduce((sum, proposal) => sum + proposal.fundingVotes, 0n)))
+    field("FundedSlate", slate.hash, "totalFundingVotesReceived", decimal(inSlate.reduce((sum, proposal) => sum + proposal.fundingVotes, 0n)))
     field("FundedSlate", slate.hash, "updateBlock", slate.block)
   })
   count("FundedSlate", new Set(slates.map((slate) => slate.hash)).size)
@@ -447,4 +430,4 @@ async function grantExpectations(chain, grants, events, headBlock, kinds = KINDS
 // the ids the mappings give the grant entities
 const ids = { periodId, proposalEntityId, periodVoteId, stageVoteId, paramsId }
 
-module.exports = { grantContracts, grantEvents, grantExpectations, ids, wadDecimal }
+module.exports = { grantContracts, grantEvents, grantExpectations, ids, wadDecimal: decimal }

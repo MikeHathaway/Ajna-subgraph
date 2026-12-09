@@ -359,6 +359,7 @@ async function main() {
   const expected = checks.map((check) => {
     if (check.kind === "count") return `assert.entityCount("${check.entity}", ${check.count})`
     if (check.kind === "absent") return `assert.notInStore("${check.entity}", "${check.id}")`
+    if (check.value === null) return `assert.assertNull(store.get("${check.entity}", "${check.id}")!.get("${check.field}"))`
     return `assert.fieldEquals("${check.entity}", "${check.id}", "${check.field}", ${JSON.stringify(check.value)})`
   })
 
@@ -374,6 +375,7 @@ async function main() {
   out.push(`// the end of each block, and ${expected.length} checks of the entities against the chain's final state.`)
   out.push(`// Contracts: ajna-v3 ${JSON.parse(fs.readFileSync(path.join(ROOT, "abis", "ajna-v3.lock.json"), "utf8")).commit}.`)
   out.push(`import { assert, clearStore, describe, log, newMockEvent, test } from "matchstick-as/assembly/index"`)
+  if (checks.some((check) => check.value === null)) out.push(`import { store } from "@graphprotocol/graph-ts"`)
   out.push(``)
   for (const kind of ["factory", "pool", "manager"]) {
     const names = [...usedEvents[kind]].sort()

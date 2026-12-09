@@ -24,6 +24,22 @@ function loadPlace(bucket: Bucket, lender: Address): ExitQueuePlace | null {
   return ExitQueuePlace.load(getLendId(bucket.id, lender))
 }
 
+// Bankruptcy can reveal the final queue bounds before the mark that extended the tail.
+// Compare exact LP units because a small move in a long-running queue can round away in decimal.
+export function advanceQueueHead(bucket: Bucket, head: BigInt): void {
+  if (head.gt(bucket.queueHeadWad)) {
+    bucket.queueHeadWad = head
+    bucket.queueHead = wadToDecimal(head)
+  }
+}
+
+export function advanceQueueTail(bucket: Bucket, tail: BigInt): void {
+  if (tail.gt(bucket.queueTailWad)) {
+    bucket.queueTailWad = tail
+    bucket.queueTail = wadToDecimal(tail)
+  }
+}
+
 // MarkQuoteForWithdrawal: the lender's whole LP joins the back of the bucket's queue.
 export function openExitQueuePlace(
   pool: Pool,
@@ -48,15 +64,12 @@ export function openExitQueuePlace(
   place.markedAtTimestamp = block.timestamp
   place.save()
 
-  // Bankruptcy can reveal the final queue bounds before this mark's log.
-  const tail = wadToDecimal(queueStart.plus(lp))
-  if (bucket.queueTail.lt(tail)) bucket.queueTail = tail
+  advanceQueueTail(bucket, queueStart.plus(lp))
 }
 
 // ExitQueueFunded: the queue's head moved, and what paid for the LP it passed joined the escrow.
 export function fundExitQueue(bucket: Bucket, quote: BigInt, collateral: BigInt, queueHead: BigInt): void {
-  const head = wadToDecimal(queueHead)
-  if (bucket.queueHead.lt(head)) bucket.queueHead = head
+  advanceQueueHead(bucket, queueHead)
   bucket.escrowQuote = bucket.escrowQuote.plus(wadToDecimal(quote))
   bucket.escrowCollateral = bucket.escrowCollateral.plus(wadToDecimal(collateral))
 }

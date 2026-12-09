@@ -32,6 +32,7 @@ import {
   LoanState,
   PoolSnapshot,
   mockBucketInfo,
+  mockBucketInfoReverts,
   mockDeletedLoan,
   mockLoan,
   mockPoolSnapshot,
@@ -231,6 +232,14 @@ describe("ERC20Pool loan events", () => {
     assert.fieldEquals("Pool", POOL.toHexString(), "loansCount", "1")
     assert.fieldEquals("Pool", POOL.toHexString(), "pledgedCollateral", "20")
     assert.fieldEquals("Bucket", bucketId(INDEX), "t0debt", "1000")
+
+    mockPoolT0Debt(POOL, wad(0))
+    mockBucketDebt(INDEX, wad(0), wad(0))
+    mockDeletedLoan(POOL, LOAN_1)
+    handleLoanClosed(createLoanClosedEvent(POOL, 102, 0, BORROWER, LOAN_1, true))
+    handleRepayDebt(createRepayDebtEvent(POOL, 102, 1, BORROWER, LOAN_1, INDEX, wad(1020), wad(20)))
+    assert.fieldEquals("Loan", id, "status", "Closed")
+    assert.fieldEquals("Loan", id, "inflatorAtDraw", "1.02")
   })
 
   test("prices a loan when its pool has never had a reader snapshot", () => {
@@ -605,10 +614,11 @@ describe("ERC20Pool loan events", () => {
     assert.fieldEquals("Loan", id, "collateralPledged", "0")
     assert.fieldEquals("Loan", id, "createdAtBlockNumber", "101")
     assert.fieldEquals("Loan", id, "closedAtBlockNumber", "101")
-    // from the DrawDebt event, the pool's loan term and the pool's inflator in that block
+    // The opening event gives the bucket and the loan term gives expiry. The deleted
+    // loan's inflator at draw is unknown even though the pool snapshot succeeded.
     assert.fieldEquals("Loan", id, "bucketIndex", "2550")
     assert.fieldEquals("Loan", id, "expiry", expiryOf(101).toString())
-    assert.fieldEquals("Loan", id, "inflatorAtDraw", "1.02")
+    assert.assertTrue(storedLoan(id).inflatorAtDraw === null)
 
     assert.fieldEquals("DrawDebt", eventEntityId(draw), "loan", id)
     assert.fieldEquals("LoanClosed", eventEntityId(closed), "loan", id)
@@ -617,6 +627,23 @@ describe("ERC20Pool loan events", () => {
     assert.fieldEquals("Pool", POOL.toHexString(), "loansCount", "0")
     assert.fieldEquals("Pool", POOL.toHexString(), "pledgedCollateral", "0")
     assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "2")
+  })
+
+  test("a loan first drawn and deleted before the readers deploy has no observed draw inflator", () => {
+    clearStore()
+    mockPoolSnapshotReverts(deployment().poolInfoUtilsMulticall, POOL)
+    mockPoolT0Debt(POOL, wad(0))
+    handlePoolCreated(createPoolCreatedEvent(deployment().factory, POOL, COLLATERAL, QUOTE, CREATED_AT, 0))
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    mockDeletedLoan(POOL, LOAN_1)
+    handleDrawDebt(createDrawDebtEvent(POOL, 101, 0, BORROWER, LOAN_1, INDEX, wad(1000), wad(20)))
+    handleLoanClosed(createLoanClosedEvent(POOL, 101, 1, BORROWER, LOAN_1, true))
+    handleRepayDebt(createRepayDebtEvent(POOL, 101, 2, BORROWER, LOAN_1, INDEX, wad(1000), wad(20)))
+
+    const id = loanEntityId(POOL, LOAN_1)
+    assert.fieldEquals("Pool", POOL.toHexString(), "updatedAtBlockNumber", "0")
+    assert.fieldEquals("Loan", id, "status", "Closed")
+    assert.assertTrue(storedLoan(id).inflatorAtDraw === null)
   })
 
   test("reads a loan once per block", () => {

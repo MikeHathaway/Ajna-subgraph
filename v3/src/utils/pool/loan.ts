@@ -48,11 +48,9 @@ export function createLoan(pool: Pool, loanId: Bytes, bucket: Bucket, block: eth
   loan.t0debt = ZERO_BD
   loan.t0Tp = ZERO_BD
   loan.thresholdPrice = ZERO_BD
-  // A loan expires one loan term after it opens, at the inflator of the block it opens in.
-  // refreshLoan replaces both with the pool's own values, unless the loan closes within the
-  // block it opens in and can no longer be read.
+  // The opening block and factory term determine expiry. Only a live loanDetails read
+  // supplies inflatorAtDraw. When the loan is deleted in this block it stays null.
   loan.expiry = block.timestamp.plus(pool.loanTerm)
-  loan.inflatorAtDraw = pool.inflator
 
   loan.createdAtBlockNumber = block.number
   loan.createdAtTimestamp = block.timestamp

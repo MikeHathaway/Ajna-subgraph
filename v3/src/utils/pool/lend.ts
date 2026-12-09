@@ -24,10 +24,8 @@ class LenderPosition {
   ) {}
 }
 
-// The same from the pool's own getters, for a block in which the reader cannot be read. It follows
-// PoolInfoUtils.lenderPosition in everything but the worth of the LP still in the bucket, which
-// is taken at the exchange rate the pool reports. The pool rounds that rate up and the product is
-// rounded down here, so the worth can be above the reader's in its last digits.
+// The pool values live LP at the stored inflator. The current reader also includes interest
+// pending since that checkpoint. The pool rounds its exchange rate up before we multiply by LP.
 //
 // Null if the pool does not answer either.
 function lenderPositionFromPool(pool: ERC20Pool, index: BigInt, lender: Address, lp: BigInt): LenderPosition | null {
@@ -86,7 +84,8 @@ export function updateLend(pool: Pool, bucket: Bucket, lender: Address, block: e
   }
 
   let position: LenderPosition | null
-  const positionCall = PoolInfoUtils.bind(poolDeployment(pool).poolInfoUtils).try_lenderPosition(
+  const reader = poolDeployment(pool).poolInfoUtils
+  const positionCall = PoolInfoUtils.bind(reader).try_lenderPosition(
     poolAddress,
     index,
     lender
@@ -124,6 +123,7 @@ export function updateLend(pool: Pool, bucket: Bucket, lender: Address, block: e
   lend.epoch = bucket.epoch
   lend.lpb = wadToDecimal(lp)
   lend.lpbValueInQuote = wadToDecimal(position.liveWorth.plus(position.fundedWorth))
+  lend.quoteValueSource = positionCall.reverted ? poolAddress : reader
   lend.marked = position.marked
   lend.liveLpb = wadToDecimal(position.liveLp)
   lend.fundedValueInQuote = wadToDecimal(position.fundedWorth)

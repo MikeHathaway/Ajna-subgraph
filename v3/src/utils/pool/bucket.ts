@@ -60,6 +60,8 @@ export function updateBucket(pool: Pool, index: i32, block: ethereum.Block): Buc
     bucket.bankruptcyTime = ZERO_BI
     bucket.queueHead = ZERO_BD
     bucket.queueTail = ZERO_BD
+    bucket.queueHeadWad = ZERO_BI
+    bucket.queueTailWad = ZERO_BI
     bucket.escrowQuote = ZERO_BD
     bucket.escrowCollateral = ZERO_BD
   }
