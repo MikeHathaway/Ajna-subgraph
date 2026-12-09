@@ -150,6 +150,8 @@ type Bucket @entity(immutable: false) {
   bankruptcyTime: BigInt!        # most recent bankruptcy timestamp, or zero
   queueHead: BigDecimal!         # LP the queue has funded or given up so far
   queueTail: BigDecimal!         # LP marked so far; queueTail - queueHead is marked LP still waiting in the bucket
+  queueHeadWad: BigInt!          # exact cumulative funded or given-up LP, in units of 1e-18 LP
+  queueTailWad: BigInt!          # exact cumulative marked LP, in units of 1e-18 LP
   escrowQuote: BigDecimal!       # quote escrowed for funded places, not yet claimed
   escrowCollateral: BigDecimal!  # collateral escrowed for funded places, not yet claimed
   exitQueuePlaces: [ExitQueuePlace!]! @derivedFrom(field: "bucket")
@@ -172,15 +174,17 @@ type Lend @entity(immutable: false) {
   lender: Bytes!                # address of the lender
   account: Account!             # the same lender, as an Account
   lpb: BigDecimal!              # all LP the lender holds in the bucket
-  # quote value of that LP: LP still in the bucket at the bucket's exchange rate, plus LP the
-  # exit queue has funded at the worth it was funded at
+  # Live LP valued by quoteValueSource, plus the fixed worth of funded LP.
   lpbValueInQuote: BigDecimal!
+  # Contract that supplied the valuation at updatedAtBlockNumber. The current reader projects pending
+  # interest, the November reader uses checkpointed interest, and the pool uses its checkpointed rate.
+  quoteValueSource: Bytes!
   depositTime: BigInt!          # timestamp the pool records for the lender's last deposit
 
   # EXIT QUEUE
   # As read when the Lend was last refreshed. The queue can fund a marked lender's LP without an
   # event that names them, so liveLpb and fundedValueInQuote can be out of date: the lender's
-  # ExitQueuePlace and the bucket's queueHead always tell how much of their LP is funded.
+  # ExitQueuePlace and the bucket's queueHeadWad tell exactly how much LP the queue has passed.
   marked: Boolean!              # whether the lender has marked their LP in this bucket for withdrawal
   liveLpb: BigDecimal!          # LP still in the bucket and earning: all of lpb unless some of it is funded
   fundedValueInQuote: BigDecimal! # worth of the funded LP, fixed when it was funded and claimable from escrow
@@ -193,8 +197,8 @@ type Lend @entity(immutable: false) {
 # mark for withdrawal until their claims have redeemed all of its LP, and has the same id as
 # the lender's Lend. It follows the pool's events, so unlike a Lend it is exact after every event.
 #
-# The place covers the queue from queueStart to queueStart + lpb. The part of it below the
-# bucket's queueHead has been funded (or given up), and can be claimed with removeQuoteToken or
+# The place covers the queue from queueStartWad to queueStartWad + lpbWad. The part below the
+# bucket's queueHeadWad has been funded (or given up), and can be claimed with removeQuoteToken or
 # removeCollateral.
 type ExitQueuePlace @entity(immutable: false) {
   id: Bytes!                    # $bucketId + '|' + $lender
@@ -241,7 +245,7 @@ type Loan @entity(immutable: false) {
   # pool's own check, so do not decide whether a loan can be called by comparing it with the
   # bucket price.
   thresholdPrice: BigDecimal!
-  inflatorAtDraw: BigDecimal!   # pool inflator when the loan was opened
+  inflatorAtDraw: BigDecimal    # recorded by the loan at draw; null if deleted before the first end-of-block read
   expiry: BigInt!               # timestamp after which the loan can be called whatever its collateral
   movedFrom: Loan               # loan whose debt was moved to open this one, if it was opened by a move
   movedTo: [Loan!]! @derivedFrom(field: "movedFrom")

@@ -28,7 +28,7 @@ The v3 subgraph is a separate deployment with its own schema. It follows the v3 
 | `account.pools`, `kicks`, `takes`, `settles`, `reserveAuctions` | Gone. `account.lends`, `loans`, `positions` and `exitQueuePlaces` remain or are new. |
 | `position(id: <token id>)`, `position.indexes` | `positions(where: { positionManager, tokenId })`, `position.lends`. Each factory has its own PositionManager, and token ids repeat across them. |
 | `position.tokenURI` | Not stored. Read it from the PositionManager. |
-| Withdrawing from a bucket whose quote is lent out | New: the exit queue. `ExitQueuePlace`, the bucket's `queueHead`, `queueTail`, `escrowQuote` and `escrowCollateral`, and `isExitClaim` on `RemoveQuoteToken` and `RemoveCollateral`. |
+| Withdrawing from a bucket whose quote is lent out | Query `ExitQueuePlace` and the bucket's `queueHeadWad`, `queueTailWad`, `escrowQuote` and `escrowCollateral`. `RemoveQuoteToken` and `RemoveCollateral` expose `isExitClaim`. |
 | `lup` on `AddQuoteToken`, `MoveQuoteToken`, `RemoveQuoteToken`, `DrawDebt`, `RepayDebt` | Gone |
 | `token.name`, `token.symbol` | Cut to 128 characters. `unknown` when the token gives neither. |
 | `token.decimals` | What the token reported when its first pool was deployed, always 0 to 18. Use the pool’s `quoteTokenScale` or `collateralScale` to convert raw units for that pool. `token.totalSupply` and `token.tokenType` are gone. |
@@ -87,22 +87,37 @@ A lender's positions in every pool, with any place they hold on an exit queue:
       bucketIndex
       lpb
       lpbValueInQuote
+      quoteValueSource
+      updatedAtBlockNumber
       marked
-      bucket { bucketPrice exchangeRate queueHead }
+      bucket { bucketPrice exchangeRate }
     }
     exitQueuePlaces {
       pool { id }
       bucketIndex
-      queueStart
-      lpb
+      bucket { queueHeadWad }
+      queueStartWad
+      lpbWad
     }
   }
 }
 ```
 
+Compare `quoteValueSource` with `pool.id`. A matching address means the live LP was priced at the pool’s checkpointed exchange rate. Otherwise the address identifies the reader. The December reader includes interest pending at `updatedAtBlockNumber`, and the November reader uses checkpointed interest. Funded claims keep the worth recorded by the exit queue.
+
 A bankruptcy retires the bucket's epoch. Unmarked lender rows and NFT rows from retired epochs are historical snapshots of forfeited LP. A later deposit replaces the holder's snapshot under the same ID. A marked row from a retired epoch has zero live LP and retains its exit place until claim. Its valuation fields date to its last holder refresh.
 
-The amount of LP the queue has passed is `min(lpb, max(0, queueHead - queueStart))`. This can include LP given up for zero worth. For an exact current payout, read the pool’s `lenderExit` at the query block.
+For each returned exit place, compute the LP its queue has passed in units of 1e-18 LP. The GraphQL `BigInt` fields arrive as strings.
+
+```js
+const head = BigInt(place.bucket.queueHeadWad)
+const start = BigInt(place.queueStartWad)
+const remaining = BigInt(place.lpbWad)
+const passed = head > start ? head - start : 0n
+const passedLpWad = passed < remaining ? passed : remaining
+```
+
+Passed LP includes any zero-worth segment. At the query block, the pool's `lenderExit(index, lender)` reports its funded worth in quote. For the amount a maximum claim would transfer, call the deployment's `PoolInfoUtils.lenderExitClaimable(pool, index, lender)` at that block. Its two results give the payouts for claiming quote or collateral. Each claim consumes the corresponding funded worth and escrow.
 
 For withdrawal history across both Sepolia factories, query both `markQuoteForWithdrawals` (November) and `markForWithdrawals` (December). Use the transaction receipt’s log index for ordering marks within a block. On December pools, `lender` owns the place and `marker` identifies the lender or approved delegate who opened it.
 
@@ -134,7 +149,7 @@ The same, for loans already past their term at a given time:
 }
 ```
 
-Everything a borrower has borrowed in a pool, open or closed, and how each loan ended:
+The loan history below includes the opening inflator when the subgraph observed it. `inflatorAtDraw` is null for a loan opened and deleted within one block.
 
 ```graphql
 {
@@ -144,6 +159,7 @@ Everything a borrower has borrowed in a pool, open or closed, and how each loan 
     bucketIndex
     t0debt
     collateralPledged
+    inflatorAtDraw
     movedFrom { loanId }
     call { caller debt lenderCollateral callerCollateral surplusCollateral }
     closedAtTimestamp

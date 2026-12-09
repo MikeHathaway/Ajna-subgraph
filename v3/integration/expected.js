@@ -70,16 +70,25 @@ const EVENT_ENTITY = {
 
 const utf8 = (text) => Buffer.from(text, "utf8").toString("hex")
 
-// An integer of `decimals` decimals as graph-ts and graph-node print the BigDecimal: 1500000000000000000 is "1.5"
+// graph-node v0.45.0 normalizes each BigDecimal operation with bigdecimal 0.1.2's with_prec(34).
+// For unsigned contract amounts this rounds half up. For signed values that version estimates
+// the digit count from the bit length and truncates a negative remainder toward zero.
+function graphInteger(value) {
+  const negative = value < 0n
+  const digits = negative ? Math.floor((-value).toString(2).length / 3.3219280949) : value.toString().length
+  if (digits <= 34) return value
+  const unit = 10n ** BigInt(digits - 34)
+  return ((negative ? value : value + unit / 2n) / unit) * unit
+}
+
+// Apply Graph precision before placing the decimal point, without converting an amount to Number.
 function decimal(value, decimals = 18) {
-  const digits = value.toString().padStart(decimals + 1, "0")
+  const rounded = graphInteger(value)
+  const sign = rounded < 0n ? "-" : ""
+  const digits = (rounded < 0n ? -rounded : rounded).toString().padStart(decimals + 1, "0")
   const whole = digits.slice(0, digits.length - decimals)
   const fraction = digits.slice(digits.length - decimals).replace(/0+$/, "")
-  const text = fraction === "" ? whole : `${whole}.${fraction}`
-  if (text.replace(".", "").replace(/^0+/, "").length > 34) {
-    throw new Error(`${text} has more digits than a BigDecimal keeps`)
-  }
-  return text
+  return sign + (fraction === "" ? whole : `${whole}.${fraction}`)
 }
 
 // the id of the entity that records an event: its transaction hash, then its log index as four
@@ -133,7 +142,7 @@ function decimalsOfScale(scale) {
 async function expectations(chain, scenario, events, alias) {
   const head = scenario.headBlock
   const checks = []
-  const field = (entity, id, name, value) => checks.push({ kind: "field", entity, id, field: name, value: String(value) })
+  const field = (entity, id, name, value) => checks.push({ kind: "field", entity, id, field: name, value: value === null ? null : String(value) })
   const absent = (entity, id) => checks.push({ kind: "absent", entity, id })
   const count = (entity, total) => checks.push({ kind: "count", entity, count: total })
   const read = (address, iface, fn, args = []) => chain.call({ address, iface }, fn, args, head)
@@ -214,7 +223,7 @@ async function expectations(chain, scenario, events, alias) {
       }
     }
     const loan = (loanId) => {
-      if (!pool.loans.has(loanId)) pool.loans.set(loanId, {})
+      if (!pool.loans.has(loanId)) pool.loans.set(loanId, { firstBlock: event.block })
       return pool.loans.get(loanId)
     }
     const allowance = (owner, spender, index) =>
@@ -295,7 +304,9 @@ async function expectations(chain, scenario, events, alias) {
       pool.kicks.Collateral += 1
     } else if (name === "Flashloan") {
       const token = args.token.toLowerCase()
-      pool.flashloaned[token] = (pool.flashloaned[token] || 0n) + args.amount
+      // The mapping adds each displayed event amount to its displayed total. The pool scale
+      // is a power of ten, so rounding the native units here gives the same significant digits.
+      pool.flashloaned[token] = graphInteger((pool.flashloaned[token] || 0n) + graphInteger(args.amount))
     } else if (name === "InterestUpdateFailure") {
       pool.failures += 1
     }
@@ -399,6 +410,8 @@ async function expectations(chain, scenario, events, alias) {
       field("Bucket", id, "t0debt", decimal((await read(address, POOL, "bucketT0Debt", [index]))[0]))
       field("Bucket", id, "queueHead", decimal(queueHead))
       field("Bucket", id, "queueTail", decimal(queueTail))
+      field("Bucket", id, "queueHeadWad", queueHead)
+      field("Bucket", id, "queueTailWad", queueTail)
       field("Bucket", id, "escrowQuote", decimal(escrowQuote))
       field("Bucket", id, "escrowCollateral", decimal(escrowCollateral))
     }
@@ -463,6 +476,11 @@ async function expectations(chain, scenario, events, alias) {
         field("Loan", id, "bucketIndex", bucketIndex)
         field("Loan", id, "expiry", expiry)
         field("Loan", id, "inflatorAtDraw", decimal(inflatorAtDraw))
+      } else {
+        // A loan deleted in its opening block never had observable draw details.
+        const initial = await chain.call({ address, iface: POOL }, "loanDetails", [loanId], noted.firstBlock)
+        const observed = initial[1] !== 0n || initial[2] !== 0n
+        field("Loan", id, "inflatorAtDraw", observed ? decimal(initial[6]) : null)
       }
       if (noted.movedFrom) field("Loan", id, "movedFrom", loanEntityId(address, noted.movedFrom))
       if (noted.call) field("Loan", id, "call", noted.call)

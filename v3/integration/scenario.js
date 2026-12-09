@@ -173,8 +173,24 @@ async function main() {
   const loans = {}
   loans.beforeReaders = await draw(other, other, P3, wad(100), I2, await collateralFor(wad(100), I2, wad(2), 18))
   const unreadableBlock = await chain.blockNumber()
+  // A transfer does not checkpoint interest. Leave one recipient priced from the pool and
+  // the other from the newly deployed reader, with the same LP and pending bucket interest.
+  await chain.advance(DAYS)
+  async function transferIdleLp(recipient) {
+    const amount = wad(10)
+    await send(lenderA, pool(P3), "increaseLPAllowance", [recipient, [I2], [amount]])
+    await send(recipient, pool(P3), "transferLP", [lenderA, recipient, [I2]])
+    const [rate] = await chain.call(pool(P3), "bucketExchangeRate", [I2])
+    // The first deployment's reader is already available for this independent cross-check.
+    const [, , liveLp, projectedWorth] = await chain.call(info, "lenderPosition", [P3, I2, recipient])
+    if (liveLp !== amount || projectedWorth <= (amount * rate) / wad(1)) {
+      throw new Error("expected the idle bucket's projected LP value to exceed its checkpoint value")
+    }
+  }
+  await transferIdleLp(keeper)
   d7.info = await chain.deploy(deployer, built.info, [], libraries)
   d7.multicall = await chain.deploy(deployer, built.multicall, [d7.info.address])
+  await transferIdleLp(delegate)
   const manager30 = { address: d30.manager.address, iface: MANAGER }
 
   /****************************/

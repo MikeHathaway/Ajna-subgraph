@@ -535,6 +535,7 @@ describe("ERC20Pool lender events", () => {
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "1000")
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "liveLpb", "1000")
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpbValueInQuote", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "quoteValueSource", POOL.toHexString())
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "fundedValueInQuote", "0")
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "marked", "false")
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "depositTime", blockTimestamp(101).toString())
@@ -551,6 +552,7 @@ describe("ERC20Pool lender events", () => {
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "exchangeRate", "1")
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "updatedAtBlockNumber", "102")
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "1500")
+    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "quoteValueSource", deployment().poolInfoUtils.toHexString())
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "updatedAtBlockNumber", "102")
   })
 

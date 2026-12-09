@@ -69,6 +69,8 @@ import { bigIntArrayToIntArray, decimalToWad, eventId, wadToDecimal } from "../u
 import { getPoolDelegateId, setBorrowerDelegates } from "../utils/pool/borrower-delegates"
 import { startBankruptcyEpoch, updateBucket } from "../utils/pool/bucket"
 import {
+  advanceQueueHead,
+  advanceQueueTail,
   claimCollateralFromExitQueue,
   claimQuoteFromExitQueue,
   fundExitQueue,
@@ -341,8 +343,8 @@ export function handleBucketBankruptcy(event: BucketBankruptcyEvent): void {
   // Bankruptcy may precede the mark that extended the tail. The pool prevents new LP in
   // this bucket for the rest of this timestamp, so its end-of-block queue bounds are exact.
   const queue = contract.lenderExit(event.params.index, Address.zero())
-  bucket.queueHead = wadToDecimal(queue.getQueueHead_())
-  bucket.queueTail = wadToDecimal(queue.getQueueTail_())
+  advanceQueueHead(bucket, queue.getQueueHead_())
+  advanceQueueTail(bucket, queue.getQueueTail_())
   bucket.save()
 
   const bankruptcy = new BucketBankruptcy(eventId(event))
@@ -692,11 +694,12 @@ export function handleSetBorrowerDelegates(event: SetBorrowerDelegatesEvent): vo
   pool.save()
   incrementAccountTxCount(event.params.borrower)
 
-  setBorrowerDelegates(pool.id, event.params.borrower, event.params.delegates, event.params.approved)
+  const addresses = event.params.delegates
+  setBorrowerDelegates(pool.id, event.params.borrower, addresses, event.params.approved)
 
   const delegates: Bytes[] = []
-  for (let i = 0; i < event.params.delegates.length; i++) {
-    delegates.push(event.params.delegates[i])
+  for (let i = 0; i < addresses.length; i++) {
+    delegates.push(addresses[i])
   }
   const setDelegates = new SetBorrowerDelegates(eventId(event))
   setDelegates.pool = pool.id
