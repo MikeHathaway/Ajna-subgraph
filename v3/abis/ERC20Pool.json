@@ -1,5 +1,10 @@
 [
   {
+    "type": "constructor",
+    "inputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
     "type": "function",
     "name": "addCollateral",
     "inputs": [
@@ -149,25 +154,6 @@
   },
   {
     "type": "function",
-    "name": "bucketBankruptcyTime",
-    "inputs": [
-      {
-        "name": "index_",
-        "type": "uint256",
-        "internalType": "uint256"
-      }
-    ],
-    "outputs": [
-      {
-        "name": "",
-        "type": "uint256",
-        "internalType": "uint256"
-      }
-    ],
-    "stateMutability": "view"
-  },
-  {
-    "type": "function",
     "name": "bucketCollateralDust",
     "inputs": [
       {
@@ -184,6 +170,45 @@
       }
     ],
     "stateMutability": "pure"
+  },
+  {
+    "type": "function",
+    "name": "bucketDepositAt",
+    "inputs": [
+      {
+        "name": "index_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "inflator_",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "lps_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "collateral_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "deposit_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "lent_",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
   },
   {
     "type": "function",
@@ -236,6 +261,25 @@
   {
     "type": "function",
     "name": "bucketLent",
+    "inputs": [
+      {
+        "name": "index_",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "bucketMarkedLenders",
     "inputs": [
       {
         "name": "index_",
@@ -308,6 +352,40 @@
         "name": "loanId_",
         "type": "bytes32",
         "internalType": "bytes32"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "debt_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "lenderCollateral_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "callerCollateral_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "surplusCollateral_",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "callLoans",
+    "inputs": [
+      {
+        "name": "loanIds_",
+        "type": "bytes32[]",
+        "internalType": "bytes32[]"
       }
     ],
     "outputs": [
@@ -572,6 +650,35 @@
   },
   {
     "type": "function",
+    "name": "forfeitExit",
+    "inputs": [
+      {
+        "name": "index_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "maxWorth_",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "lp_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "worth_",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "improveLoan",
     "inputs": [
       {
@@ -587,7 +694,7 @@
     ],
     "outputs": [
       {
-        "name": "newLoanId_",
+        "name": "loanIdOut_",
         "type": "bytes32",
         "internalType": "bytes32"
       },
@@ -795,11 +902,6 @@
         "name": "lpBalance_",
         "type": "uint256",
         "internalType": "uint256"
-      },
-      {
-        "name": "depositTime_",
-        "type": "uint256",
-        "internalType": "uint256"
       }
     ],
     "stateMutability": "view"
@@ -812,6 +914,30 @@
         "name": "borrower_",
         "type": "address",
         "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "loanClaim",
+    "inputs": [
+      {
+        "name": "loanId_",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      },
+      {
+        "name": "inflator_",
+        "type": "uint256",
+        "internalType": "uint256"
       }
     ],
     "outputs": [
@@ -890,6 +1016,30 @@
       },
       {
         "name": "",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "loanStop",
+    "inputs": [
+      {
+        "name": "loanId_",
+        "type": "bytes32",
+        "internalType": "bytes32"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "stopInflator_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "skipped_",
         "type": "uint256",
         "internalType": "uint256"
       }
@@ -1120,6 +1270,128 @@
   },
   {
     "type": "function",
+    "name": "previewExitClaim",
+    "inputs": [
+      {
+        "name": "lender_",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "index_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "maxAmount_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "collateral_",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "amount_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "lp_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "forgivenWorth_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "stillMarked_",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "previewForfeitExit",
+    "inputs": [
+      {
+        "name": "lender_",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "index_",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "lp_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "worth_",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "previewWithdrawal",
+    "inputs": [
+      {
+        "name": "lender_",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "index_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "maxAmount_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "collateral_",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "removedAmount_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "redeemedLP_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "transferAmount_",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "quoteSurplusInfo",
     "inputs": [],
     "outputs": [
@@ -1243,6 +1515,16 @@
         "name": "loanId_",
         "type": "bytes32",
         "internalType": "bytes32"
+      },
+      {
+        "name": "bucketIndex_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "maxQuoteTokenAmountToRepay_",
+        "type": "uint256",
+        "internalType": "uint256"
       }
     ],
     "outputs": [
@@ -1253,6 +1535,11 @@
       },
       {
         "name": "thresholdPrice_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "amountRepaid_",
         "type": "uint256",
         "internalType": "uint256"
       }
@@ -1572,25 +1859,6 @@
   },
   {
     "type": "event",
-    "name": "BucketBankruptcy",
-    "inputs": [
-      {
-        "name": "index",
-        "type": "uint256",
-        "indexed": true,
-        "internalType": "uint256"
-      },
-      {
-        "name": "lpForfeited",
-        "type": "uint256",
-        "indexed": false,
-        "internalType": "uint256"
-      }
-    ],
-    "anonymous": false
-  },
-  {
-    "type": "event",
     "name": "DecreaseLPAllowance",
     "inputs": [
       {
@@ -1659,6 +1927,62 @@
   },
   {
     "type": "event",
+    "name": "ExitEscrowToSurplus",
+    "inputs": [
+      {
+        "name": "index",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "quote",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "collateral",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "ExitForfeited",
+    "inputs": [
+      {
+        "name": "lender",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "index",
+        "type": "uint256",
+        "indexed": true,
+        "internalType": "uint256"
+      },
+      {
+        "name": "lp",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "worth",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
     "name": "ExitQueueFunded",
     "inputs": [
       {
@@ -1706,6 +2030,12 @@
       },
       {
         "name": "quote",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
+      },
+      {
+        "name": "collateral",
         "type": "uint256",
         "indexed": false,
         "internalType": "uint256"
@@ -2398,12 +2728,12 @@
   },
   {
     "type": "error",
-    "name": "BucketBankruptcyBlock",
+    "name": "BucketIndexOutOfBounds",
     "inputs": []
   },
   {
     "type": "error",
-    "name": "BucketIndexOutOfBounds",
+    "name": "BucketLPLimit",
     "inputs": []
   },
   {
@@ -2414,6 +2744,11 @@
   {
     "type": "error",
     "name": "DustAmountNotExceeded",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "ExitStillPayable",
     "inputs": []
   },
   {
@@ -2459,6 +2794,11 @@
   {
     "type": "error",
     "name": "InvalidAllowancesInput",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "InvalidAmount",
     "inputs": []
   },
   {

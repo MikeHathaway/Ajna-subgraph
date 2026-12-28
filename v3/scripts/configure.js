@@ -90,13 +90,13 @@ function buildView(config, configFile) {
   const deployments = config.deployments.map((entry, i) => {
     const where = `deployments[${i}]`
     if (entry === null || typeof entry !== "object") fail(`${where} must be an object`)
-    // Configs written before master support describe pools with the original event ABI.
-    const poolVersion = entry.poolVersion === undefined ? "da4d2560" : entry.poolVersion
-    if (poolVersion !== "current" && poolVersion !== "da4d2560") {
-      fail(`${where}.poolVersion must be "current" or "da4d2560"`)
+    const { poolVersion } = entry
+    if (!["da4d2560", "e7661ccc", "c31e2286"].includes(poolVersion)) {
+      fail(`${where}.poolVersion must identify a supported contract revision, got ${JSON.stringify(poolVersion)}`)
     }
     return {
-      isLegacy: poolVersion === "da4d2560",
+      poolVersion,
+      multiTerm: poolVersion === "c31e2286",
       // Data source names must be unique. The first deployment keeps the bare names, because the
       // mappings import their generated event types from generated/ERC20PoolFactory and
       // generated/PositionManager.
@@ -116,9 +116,10 @@ function buildView(config, configFile) {
   const repeated = emitters.find((emitter, i) => emitters.indexOf(emitter) !== i)
   if (repeated) fail(`${repeated} is listed as a contract to index more than once`)
 
-  // Both templates supply types imported by the shared mappings, including on a single-version network.
+  // All three templates supply types imported by the shared mappings, including on a single-version network.
   const poolTemplates = [
-    { name: "ERC20Pool", abiFile: "./abis/ERC20Pool.json", isLegacy: false },
+    { name: "ERC20Pool", abiFile: "./abis/ERC20Pool.json", multiTerm: true },
+    { name: "ERC20PoolDecember", abiFile: "./abis/e7661ccc/ERC20Pool.json", bankruptcy: true },
     { name: "ERC20PoolLegacy", abiFile: "./abis/da4d2560/ERC20Pool.json", isLegacy: true },
   ]
   return { network: config.network, configFile, deployments, poolTemplates, hasDeployments: deployments.length > 0, grants }
@@ -160,6 +161,11 @@ function checkManifest(manifestText) {
       .map(eventSignature)
     const handled = mapping.eventHandlers.map((entry) => entry.event)
     const notIndexed = NOT_INDEXED[abiName] || []
+    for (const signature of new Set(handled)) {
+      if (handled.filter((s) => s === signature).length !== 1) {
+        problems.add(`${source.name} registers ${signature} more than once`)
+      }
+    }
     for (const signature of emitted) {
       if (!handled.includes(signature) && !notIndexed.includes(signature)) {
         problems.add(`${abiName} emits ${signature}, which has no handler in the manifest`)
@@ -219,4 +225,6 @@ function main() {
   )
 }
 
-main()
+if (require.main === module) main()
+
+module.exports = { buildView, checkManifest }

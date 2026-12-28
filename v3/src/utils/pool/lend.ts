@@ -7,7 +7,9 @@ import { PoolInfoUtils } from "../../../generated/templates/ERC20Pool/PoolInfoUt
 import { ensureAccount } from "../account"
 import { ONE_WAD_BI, ZERO_BI } from "../constants"
 import { wadToDecimal } from "../convert"
-import { poolDeployment } from "../deployments"
+import { lpQuoteValue } from "../math"
+import { ERC20PoolOld } from "../../../generated/templates/ERC20Pool/ERC20PoolOld"
+import { MULTI_TERM, poolDeployment } from "../deployments"
 
 export function getLendId(bucketId: Bytes, lender: Bytes): Bytes {
   return bucketId.concat(Bytes.fromUTF8("|")).concat(lender)
@@ -25,10 +27,10 @@ class LenderPosition {
 }
 
 // The pool values live LP at the stored inflator. The current reader also includes interest
-// pending since that checkpoint. The pool rounds its exchange rate up before we multiply by LP.
+// pending since that checkpoint. Use the full precision inputs if the bucket price is known.
 //
 // Null if the pool does not answer either.
-function lenderPositionFromPool(pool: ERC20Pool, index: BigInt, lender: Address, lp: BigInt): LenderPosition | null {
+function lenderPositionFromPool(pool: ERC20Pool, index: BigInt, lender: Address, lp: BigInt, multiTerm: boolean, price: BigInt | null): LenderPosition | null {
   const exitCall = pool.try_lenderExit(index, lender)
   if (exitCall.reverted) return null
   const marked = exitCall.value.getMarked_()
@@ -46,8 +48,15 @@ function lenderPositionFromPool(pool: ERC20Pool, index: BigInt, lender: Address,
 
   // the bucket's LP, collateral and deposit
   const bucketCall = pool.try_bucketInfo(index)
+  if (bucketCall.reverted) return null
+  const b = bucketCall.value
+  if (multiTerm && (price !== null || b.value1.isZero())) {
+    // No price is needed for a quote-only bucket, even before the reader exists.
+    const worth = lpQuoteValue(liveLp, b.value0, b.value2, b.value1, price !== null ? price : ZERO_BI)
+    return new LenderPosition(marked, liveLp, worth, fundedWorth)
+  }
   const rateCall = pool.try_bucketExchangeRate(index)
-  if (bucketCall.reverted || rateCall.reverted) return null
+  if (rateCall.reverted) return null
   // LP in a bucket that holds nothing is worth nothing, though the pool reports a rate of 1 for it
   const holdsNothing = bucketCall.value.value1.equals(ZERO_BI) && bucketCall.value.value2.equals(ZERO_BI)
   const liveWorth = holdsNothing ? ZERO_BI : liveLp.times(rateCall.value).div(ONE_WAD_BI)
@@ -61,7 +70,7 @@ function lenderPositionFromPool(pool: ERC20Pool, index: BigInt, lender: Address,
 // removals are claims from escrow that follow different arithmetic, and TransferLP does not say
 // how much LP moved in each bucket.
 //
-// The LP and the deposit time are stored values of the pool, which it always answers with. The
+// LP is stored by the pool. Only older pools also store the deposit time. The
 // rest comes from the reader contract, and if that cannot be read (see updateBucket), from the
 // pool's own getters. So a lender whose only event is in a block before the reader was deployed
 // still has a Lend. If the pool does not answer those either, the Lend is left as it is.
@@ -76,15 +85,23 @@ export function updateLend(pool: Pool, bucket: Bucket, lender: Address, block: e
   let lend = Lend.load(lendId)
   if (lend != null && lend.updatedAtBlockNumber.equals(block.number)) return
 
-  const info = poolContract.lenderInfo(index, lender)
-  const lp = info.getLpBalance_()
+  const deployment = poolDeployment(pool)
+  let lp: BigInt
+  let depositTime: BigInt | null = null
+  if (deployment.version == MULTI_TERM) {
+    lp = poolContract.lenderInfo(index, lender)
+  } else {
+    const info = ERC20PoolOld.bind(poolAddress).lenderInfo(index, lender)
+    lp = info.getLpBalance_()
+    depositTime = info.getDepositTime_()
+  }
   if (lp.equals(ZERO_BI)) {
     if (lend != null) store.remove("Lend", lendId.toHexString())
     return
   }
 
   let position: LenderPosition | null
-  const reader = poolDeployment(pool).poolInfoUtils
+  const reader = deployment.poolInfoUtils
   const positionCall = PoolInfoUtils.bind(reader).try_lenderPosition(
     poolAddress,
     index,
@@ -98,7 +115,7 @@ export function updateLend(pool: Pool, bucket: Bucket, lender: Address, block: e
       positionCall.value.getFundedWorth_()
     )
   } else {
-    position = lenderPositionFromPool(poolContract, index, lender, lp)
+    position = lenderPositionFromPool(poolContract, index, lender, lp, deployment.version == MULTI_TERM, bucket.priceWad)
   }
   if (position == null) {
     log.warning("updateLend: could not read lender {} in bucket {} of pool {} at block {}; keeping the Lend as it is", [
@@ -127,7 +144,7 @@ export function updateLend(pool: Pool, bucket: Bucket, lender: Address, block: e
   lend.marked = position.marked
   lend.liveLpb = wadToDecimal(position.liveLp)
   lend.fundedValueInQuote = wadToDecimal(position.fundedWorth)
-  lend.depositTime = info.getDepositTime_()
+  lend.depositTime = depositTime
   lend.updatedAtBlockNumber = block.number
   lend.updatedAtTimestamp = block.timestamp
   lend.save()

@@ -28,10 +28,11 @@ test("large flashloan totals reflect the rounding of each indexed event", async 
   const pool = "0x0000000000000000000000000000000000000002"
   const quote = "0x0000000000000000000000000000000000000003"
   const collateral = "0x0000000000000000000000000000000000000004"
-  const deployment = { factory: { address: factory }, positionManager: { address: "manager" } }
+  const deployment = { poolVersion: "c31e2286", factory: { address: factory }, positionManager: { address: "manager" } }
   const events = [{
     kind: "factory", deployment: 0, name: "PoolCreated", block: 1,
-    args: { pool_: pool, quote_: quote, collateral_: collateral }
+    transactionHash: "0x" + "1".repeat(64), logIndex: 0,
+    args: { pool_: pool, quote_: quote, collateral_: collateral, loanTerm_: 2592000n }
   }]
   // Each 4-wei addition is lost at this magnitude. Rounding their exact sum only at
   // the end would instead produce an extra 10 wei.
@@ -39,7 +40,7 @@ test("large flashloan totals reflect the rounding of each indexed event", async 
     events.push({ kind: "pool", address: pool, name: "Flashloan", args: { token: quote, amount } })
   }
   const reads = {
-    getNumberOfDeployedPools: [1n], loanTerm: [3600n], quoteTokenScale: [1n], collateralScale: [1n],
+    getNumberOfDeployedPools: [1n], loanTerm: [2592000n], deployedPool: [pool], quoteTokenScale: [1n], collateralScale: [1n],
     pledgedCollateral: [0n], lenderCollateral: [0n], totalT0Debt: [0n],
     quoteSurplusInfo: [0n, 0n, 0n, 0n], collateralSurplusInfo: [0n, 0n, 0n, 0n]
   }

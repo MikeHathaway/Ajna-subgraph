@@ -7,6 +7,7 @@ import { StdInvariant } from '@std/StdInvariant.sol';
 import { ERC20Pool }              from 'src/ERC20Pool.sol';
 import { ERC20PoolFactory }       from 'src/ERC20PoolFactory.sol';
 import { PoolInfoUtils }          from 'src/PoolInfoUtils.sol';
+import { IPoolFactory }           from 'src/interfaces/pool/IPoolFactory.sol';
 import { DEPOSIT_MATURITY_EPOCH } from 'src/libraries/helpers/PoolHelper.sol';
 
 import { Token, TokenWithNDecimals } from '../../utils/Tokens.sol';
@@ -15,7 +16,7 @@ import { Token, TokenWithNDecimals } from '../../utils/Tokens.sol';
  *  @dev Checks the Ajna v3 subgraph's event accounting against the pool.
  *
  *       The subgraph does not read `Pool.pledgedCollateral` and `Pool.lenderCollateral` from the chain. It adds them
- *       up from five events (v3/src/mappings/erc-20-pool.ts in the Ajna-subgraph repository):
+ *       up from seven events (v3/src/mappings/erc-20-pool.ts in the Ajna-subgraph repository):
  *
  *         AddCollateral     lenderCollateral  += amount
  *         RemoveCollateral  lenderCollateral  -= amount
@@ -23,12 +24,14 @@ import { Token, TokenWithNDecimals } from '../../utils/Tokens.sol';
  *         RepayDebt         pledgedCollateral -= collateralPulled
  *         LoanCalled        pledgedCollateral -= lenderCollateral + callerCollateral + surplusCollateral
  *                           lenderCollateral  += lenderCollateral
+ *         ExitRemainderToSurplus and ExitEscrowToSurplus each debit lenderCollateral by collateral.
+ *       Funding moves collateral between bucket and escrow. Forfeited worth is not a token transfer.
  *
  *       This handler drives a pool through every action that touches collateral, replays the events of each call
  *       that succeeded with exactly those rules, and requires the two totals to equal the pool's own after every call.
  *
  *       Every pool call goes through `_exec`, which records the call's logs and replays them only if the call
- *       succeeded: forge's recorded logs include those of a call that reverted.
+ *       succeeded, so even Foundry versions that capture reverted logs cannot count them.
  *
  *       The totals are checked inside the handler call that made the pool call, so a mismatch reverts that call.
  *       The invariant campaign must therefore run with `fail_on_revert` on: with it off, forge discards the
@@ -54,7 +57,7 @@ contract SubgraphReplayHandler is Test {
     address public immutable pauper = makeAddr("pauper");
 
     // prices of roughly 3000, 1 and 0.025 quote per collateral, so collateral amounts differ by orders of magnitude
-    uint256[3] public bucketIndexes = [uint256(2550), 4156, 4900];
+    uint256[] public bucketIndexes = [uint256(2550), 4156, 4900];
 
     // the handler's own clock: time and block number must not go back between calls
     uint256 public clock;
@@ -63,6 +66,18 @@ contract SubgraphReplayHandler is Test {
     // The totals as the subgraph computes them. Signed, so that a rule taking off too much shows as a mismatch.
     int256 public sgPledged;
     int256 public sgLender;
+
+    // Separate custody from ownership. A fully funded queue can still have open places.
+    struct Queue {
+        uint256 head;
+        uint256 tail;
+        uint256 marked;
+        uint256 quote;
+        uint256 collateral;
+        mapping(address => uint256) remainingLP;
+    }
+    mapping(uint256 => Queue) internal queues;
+    mapping(bytes32 => uint256) internal beforeCall;
 
     // how often each case was reached
     mapping(string => uint256) public seen;
@@ -74,8 +89,13 @@ contract SubgraphReplayHandler is Test {
     bytes32 internal constant DRAW_DEBT         = keccak256("DrawDebt(address,bytes32,uint256,uint256,uint256)");
     bytes32 internal constant REPAY_DEBT        = keccak256("RepayDebt(address,bytes32,uint256,uint256,uint256)");
     bytes32 internal constant LOAN_CALLED       = keccak256("LoanCalled(bytes32,address,uint256,uint256,uint256,uint256)");
-    // counted only, to show what the run reached
+    bytes32 internal constant EXIT_REMAINDER    = keccak256("ExitRemainderToSurplus(uint256,uint256,uint256)");
+    bytes32 internal constant EXIT_ESCROW       = keccak256("ExitEscrowToSurplus(uint256,uint256,uint256)");
+    bytes32 internal constant EXIT_FORFEITED    = keccak256("ExitForfeited(address,uint256,uint256,uint256)");
+    bytes32 internal constant MARK              = keccak256("MarkForWithdrawal(address,uint256,address,uint256,uint256)");
+    bytes32 internal constant REMOVE_QUOTE      = keccak256("RemoveQuoteToken(address,uint256,uint256,uint256)");
     bytes32 internal constant EXIT_QUEUE_FUNDED = keccak256("ExitQueueFunded(uint256,uint256,uint256,uint256,uint256)");
+    // counted only, to show what the run reached
     bytes32 internal constant MOVE_LOAN         = keccak256("MoveLoan(address,bytes32,bytes32,uint256,uint256,uint256,uint256)");
     bytes32 internal constant IMPROVE_LOAN      = keccak256("ImproveLoan(address,bytes32,bytes32)");
     bytes32 internal constant LOAN_CLOSED       = keccak256("LoanClosed(address,bytes32,bool)");
@@ -137,10 +157,18 @@ contract SubgraphReplayHandler is Test {
                 (uint256 amount, ) = abi.decode(logs_[i].data, (uint256, uint256));
                 sgLender += int256(amount);
                 _note("AddCollateral");
-            } else if (topic == REMOVE_COLLATERAL) {
-                (uint256 amount, ) = abi.decode(logs_[i].data, (uint256, uint256));
-                sgLender -= int256(amount);
-                _note("RemoveCollateral");
+            } else if (topic == REMOVE_COLLATERAL || topic == REMOVE_QUOTE || topic == MARK || topic == EXIT_FORFEITED) {
+                _replayPlace(logs_[i], topic);
+            } else if (topic == EXIT_REMAINDER || topic == EXIT_ESCROW) {
+                (uint256 q, uint256 c) = abi.decode(logs_[i].data, (uint256, uint256));
+                // A batch can sweep collateral before the LoanCalled events credit it.
+                sgLender -= int256(c);
+                if (topic == EXIT_ESCROW) {
+                    Queue storage queue = queues[uint256(logs_[i].topics[1])];
+                    queue.quote -= q;
+                    queue.collateral -= c;
+                    if (c != 0) _note("ExitEscrowToSurplus.collateral");
+                } else if (c != 0) _note("ExitRemainderToSurplus.collateral");
             } else if (topic == DRAW_DEBT) {
                 (uint256 amountBorrowed, uint256 collateralPledged) = abi.decode(logs_[i].data, (uint256, uint256));
                 sgPledged += int256(collateralPledged);
@@ -158,15 +186,31 @@ contract SubgraphReplayHandler is Test {
                     abi.decode(logs_[i].data, (uint256, uint256, uint256, uint256));
                 sgPledged -= int256(lenderCollateral) + int256(callerCollateral) + int256(surplusCollateral);
                 sgLender  += int256(lenderCollateral);
+                bytes32 id = logs_[i].topics[1];
+                (, , uint256 remaining, , , , ) = pool.loanDetails(id);
+                uint256 pledged = beforeCall[id];
+                require(remaining + lenderCollateral + callerCollateral + surplusCollateral == pledged, "call split");
+                if (remaining == 0) {
+                    uint256 floorFee = pledged / collateralScale / 50 * collateralScale;
+                    require(callerCollateral >= floorFee, "caller below floor");
+                    if (callerCollateral == floorFee) _note(floorFee == 0 ? "LoanCalled.zeroFloor" : "LoanCalled.floor");
+                } else _note("LoanCalled.borrowerKeepsCollateral");
                 _note("LoanCalled");
                 if (lenderCollateral != 0)  _note("LoanCalled.lender");
                 if (callerCollateral != 0)  _note("LoanCalled.caller");
                 if (surplusCollateral != 0) _note("LoanCalled.surplus");
             }
             else if (topic == EXIT_QUEUE_FUNDED) {
-                (, , uint256 fundedCollateral, ) = abi.decode(logs_[i].data, (uint256, uint256, uint256, uint256));
+                (uint256 lp, uint256 q, uint256 c, uint256 head) =
+                    abi.decode(logs_[i].data, (uint256, uint256, uint256, uint256));
+                Queue storage queue = queues[uint256(logs_[i].topics[1])];
+                require(queue.head + lp == head, "noncontiguous funding");
+                queue.head = head;
+                queue.quote += q;
+                queue.collateral += c;
                 _note("ExitQueueFunded");
-                if (fundedCollateral != 0) _note("ExitQueueFunded.collateral");
+                if (c != 0) _note("ExitQueueFunded.collateral");
+                if (c == 0 && q == 0) _note("ExitQueueFunded.zero");
             }
             else if (topic == MOVE_LOAN)        _note("MoveLoan");
             else if (topic == IMPROVE_LOAN)     _note("ImproveLoan");
@@ -175,6 +219,41 @@ contract SubgraphReplayHandler is Test {
             else if (topic == KICK_COLLATERAL)  _note("KickCollateralSurplusAuction");
             else if (topic == INTEREST_FAILURE) _note("InterestUpdateFailure");
         }
+    }
+
+    function _replayPlace(Vm.Log memory log_, bytes32 topic_) internal {
+        address lender = address(uint160(uint256(log_.topics[1])));
+        Queue storage queue = queues[uint256(log_.topics[2])];
+        if (topic_ == MARK) {
+            // Funding can precede the mark. The mark still appends at the prior tail.
+            (uint256 lp, uint256 start) = abi.decode(log_.data, (uint256, uint256));
+            require(queue.remainingLP[lender] == 0 && queue.tail == start, "unexpected mark");
+            queue.remainingLP[lender] = lp;
+            queue.tail += lp;
+            ++queue.marked;
+            _note("MarkForWithdrawal");
+            return;
+        }
+        if (topic_ == EXIT_FORFEITED) {
+            (uint256 lp, ) = abi.decode(log_.data, (uint256, uint256));
+            require(lp != 0 && lp == queue.remainingLP[lender], "forfeited LP");
+            delete queue.remainingLP[lender];
+            --queue.marked;
+            _note("ExitForfeited");
+            return;
+        }
+        (uint256 amount, uint256 redeemed) = abi.decode(log_.data, (uint256, uint256));
+        if (topic_ == REMOVE_COLLATERAL) {
+            sgLender -= int256(amount);
+            _note("RemoveCollateral");
+        }
+        if (queue.remainingLP[lender] == 0) return;
+        if (topic_ == REMOVE_COLLATERAL) queue.collateral -= amount;
+        else queue.quote -= amount;
+        if (redeemed == 0 && amount != 0) _note("Exit.partialClaim");
+        if (redeemed != 0 && amount == 0) _note("Exit.zeroPaymentBurn");
+        queue.remainingLP[lender] -= redeemed;
+        if (queue.remainingLP[lender] == 0) --queue.marked;
     }
 
     /// @dev One call to the pool as `actor_`. Its events count only if it succeeded, as they do on chain.
@@ -188,11 +267,11 @@ contract SubgraphReplayHandler is Test {
             _replay(logs);
         } else {
             _note("revert");
-            // the reverted call's logs were recorded all the same: this is what `ok_` keeps out of the totals
-            for (uint256 i = 0; i < logs.length; i++) {
-                if (logs[i].emitter != address(pool) || logs[i].topics.length == 0) continue;
-                bytes32 topic = logs[i].topics[0];
-                if (topic == ADD_COLLATERAL || topic == DRAW_DEBT || topic == REPAY_DEBT) _note("revert.afterCollateralEvent");
+            // The test token checks allowance after the pool emits AddCollateral or DrawDebt.
+            // Some Foundry releases discard the logs when transferFrom reverts.
+            if (actor_ == pauper &&
+                keccak256(ret_) == keccak256(abi.encodeWithSignature("Error(string)", "ERC20: insufficient allowance"))) {
+                _note("revert.afterCollateralEvent");
             }
         }
 
@@ -203,6 +282,18 @@ contract SubgraphReplayHandler is Test {
     function assertTotals() public view {
         require(sgPledged == int256(pool.pledgedCollateral()), "SG1: replayed pledgedCollateral differs from the pool's");
         require(sgLender  == int256(pool.lenderCollateral()),  "SG2: replayed lenderCollateral differs from the pool's");
+
+        uint256 escrowed;
+        for (uint256 i; i < bucketIndexes.length; ++i) {
+            uint256 bucket = bucketIndexes[i];
+            (, , , uint256 head, uint256 tail, uint256 escrowQuote, uint256 escrowCollateral) = pool.lenderExit(bucket, address(0));
+            Queue storage queue = queues[bucket];
+            require(queue.head == head && queue.tail == tail, "exit queue bounds");
+            require(queue.marked == pool.bucketMarkedLenders(bucket), "marked lenders");
+            require(queue.quote == escrowQuote && queue.collateral == escrowCollateral, "exit escrow");
+            escrowed += queue.quote;
+        }
+        require(escrowed == pool.escrowedQuote(), "total quote escrow");
     }
 
     /// @dev The pool's totals mean what the subgraph's schema says: collateral on loans, and collateral in buckets
@@ -216,9 +307,10 @@ contract SubgraphReplayHandler is Test {
         require(onLoans == pool.pledgedCollateral(), "SG3: pledgedCollateral is not the collateral on loans");
 
         uint256 inBuckets;
-        for (uint256 i = 0; i < 3; i++) {
-            (, uint256 bucketCollateral, ) = pool.bucketInfo(bucketIndexes[i]);
-            (, , , , , , uint256 escrowCollateral) = pool.lenderExit(bucketIndexes[i], address(0));
+        for (uint256 i = 0; i < bucketIndexes.length; i++) {
+            uint256 bucket = bucketIndexes[i];
+            (, uint256 bucketCollateral, ) = pool.bucketInfo(bucket);
+            (, , , , , , uint256 escrowCollateral) = pool.lenderExit(bucket, address(0));
             inBuckets += bucketCollateral + escrowCollateral;
         }
         require(inBuckets == pool.lenderCollateral(), "SG4: lenderCollateral is not the collateral in buckets and escrow");
@@ -274,6 +366,10 @@ contract SubgraphReplayHandler is Test {
     // Each makes one pool call with the given arguments. The fuzzed actions below pick the arguments.
 
     function doDeposit(address lender_, uint256 bucket_, uint256 amount_) public tick returns (bool ok_) {
+        // The deterministic coarse-token cases also use high-price buckets outside the fuzz set.
+        uint256 i;
+        while (i < bucketIndexes.length && bucketIndexes[i] != bucket_) ++i;
+        if (i == bucketIndexes.length) bucketIndexes.push(bucket_);
         (ok_, ) = _exec(lender_, abi.encodeCall(pool.addQuoteToken, (amount_, bucket_, vm.getBlockTimestamp())));
     }
 
@@ -289,7 +385,10 @@ contract SubgraphReplayHandler is Test {
 
     function doMark(address lender_, uint256 bucket_) public tick returns (bool ok_) {
         (ok_, ) = _exec(lender_, abi.encodeCall(pool.markForWithdrawal, (lender_, bucket_)));
-        if (ok_) _note("MarkForWithdrawal");
+    }
+
+    function doForfeit(address lender_, uint256 bucket_) public tick returns (bool ok_) {
+        (ok_, ) = _exec(lender_, abi.encodeCall(pool.forfeitExit, (bucket_, type(uint256).max)));
     }
 
     function doAddCollateral(address lender_, uint256 bucket_, uint256 amount_) public tick returns (bool ok_) {
@@ -359,19 +458,36 @@ contract SubgraphReplayHandler is Test {
         if (!ok) return bytes32(0);
 
         (newLoanId_, ) = abi.decode(ret, (bytes32, uint256));
+        require(newLoanId_ == loanId_, "improvement replaced the loan");
+    }
+
+    function doRenew(bytes32 loanId_, uint256 cap_) public tick returns (bytes32 newLoanId_) {
+        address borrower = _borrowerOf(loanId_);
+        (, , , , uint256 bucket, , ) = pool.loanDetails(loanId_);
+        (bool ok, bytes memory ret) = _exec(borrower, abi.encodeCall(pool.renewLoan, (borrower, loanId_, bucket, cap_)));
+        if (!ok) return bytes32(0);
+        uint256 paid;
+        (newLoanId_, , paid) = abi.decode(ret, (bytes32, uint256, uint256));
+        require(newLoanId_ != loanId_, "renewal reused the loan");
         _track(newLoanId_);
+        _note(paid == 0 ? "renewLoan.cashless" : "renewLoan.paid");
     }
 
     function doCall(address caller_, bytes32 loanId_) public tick returns (bool ok_) {
-        (, , uint256 collateralBefore, , , , ) = pool.loanDetails(loanId_);
-        bytes memory ret;
-        (ok_, ret) = _exec(caller_, abi.encodeCall(pool.callLoan, (loanId_)));
-        if (!ok_) return false;
+        (, , beforeCall[loanId_], , , , ) = pool.loanDetails(loanId_);
+        (ok_, ) = _exec(caller_, abi.encodeCall(pool.callLoan, (loanId_)));
+    }
 
-        (, uint256 lenderCollateral, , ) = abi.decode(ret, (uint256, uint256, uint256, uint256));
-        (, , uint256 collateralAfter, , , , ) = pool.loanDetails(loanId_);
-        if (collateralAfter != 0)                _note("LoanCalled.borrowerKeepsCollateral");
-        if (lenderCollateral == collateralBefore) _note("LoanCalled.lendersTakeAll");
+    function doBatch(address caller_, bytes32[] memory ids_) public tick returns (bool ok_) {
+        uint256 calls = seen["LoanCalled"];
+        for (uint256 i; i < ids_.length; ++i) {
+            (, , beforeCall[ids_[i]], , , , ) = pool.loanDetails(ids_[i]);
+        }
+        (ok_, ) = _exec(caller_, abi.encodeCall(pool.callLoans, (ids_)));
+        if (ok_) {
+            require(seen["LoanCalled"] == calls + ids_.length, "missing per-loan call");
+            _note("callLoans");
+        }
     }
 
     function doAdvance(uint256 elapsed_) public tick {
@@ -423,6 +539,10 @@ contract SubgraphReplayHandler is Test {
 
     function mark(uint256 actorSeed_, uint256 bucketSeed_) external {
         doMark(actor(actorSeed_), index(bucketSeed_));
+    }
+
+    function forfeitExit(uint256 actorSeed_, uint256 bucketSeed_) external {
+        doForfeit(actor(actorSeed_), index(bucketSeed_));
     }
 
     /// @dev Amounts are not rounded to the collateral token's precision: the pool does that.
@@ -485,6 +605,18 @@ contract SubgraphReplayHandler is Test {
         doImproveLoan(actor(actorSeed_), loanIds[loanSeed_ % loanIds.length], index(toSeed_));
     }
 
+    function renewLoan(uint256 loanSeed_, bool allowRepayment_) external {
+        doRenew(loanIds[loanSeed_ % loanIds.length], allowRepayment_ ? type(uint256).max : 0);
+    }
+
+    function callLoans(uint256 actorSeed_, uint256 first_, uint256 second_) external {
+        bytes32[] memory ids = new bytes32[](2);
+        ids[0] = loanIds[first_ % loanIds.length];
+        ids[1] = loanIds[second_ % loanIds.length];
+        doAdvance(31 days);
+        doBatch(actor(actorSeed_), ids);
+    }
+
     /// @dev `pastExpiry_` first moves just past the loan's expiry, where any loan with debt can be called.
     function callLoan(uint256 actorSeed_, uint256 loanSeed_, bool pastExpiry_) external {
         bytes32 loanId = loanIds[loanSeed_ % loanIds.length];
@@ -538,22 +670,27 @@ contract SubgraphReplayInvariants is StdInvariant, Test {
 
     SubgraphReplayHandler internal handler;
 
-    function setUp() public {
+    function _newHandler(uint8 quoteDecimals_, uint8 collateralDecimals_, uint256 rate_) internal returns (SubgraphReplayHandler) {
         Token              ajna       = new Token('Ajna', 'AJNA');
-        TokenWithNDecimals collateral = new TokenWithNDecimals('Collateral', 'COL', uint8(vm.envOr("COLLATERAL_PRECISION", uint256(18))));
-        TokenWithNDecimals quote      = new TokenWithNDecimals('Quote', 'QUOTE', uint8(vm.envOr("QUOTE_PRECISION", uint256(18))));
+        TokenWithNDecimals collateral = new TokenWithNDecimals('Collateral', 'COL', collateralDecimals_);
+        TokenWithNDecimals quote      = new TokenWithNDecimals('Quote', 'QUOTE', quoteDecimals_);
+        ERC20PoolFactory factory = new ERC20PoolFactory(address(ajna));
+        ERC20Pool pool = ERC20Pool(factory.deployPool(address(collateral), address(quote), 30 days, rate_));
+        return new SubgraphReplayHandler(pool, quote, collateral, ajna);
+    }
 
-        // A starting rate of 100% a year, so that interest outgrows a loan's collateral within a run. The scripted
-        // test below depends on it: at a low rate its last loan is never left with less collateral than it owes.
-        ERC20PoolFactory factory = new ERC20PoolFactory(address(ajna), 30 days);
-        ERC20Pool pool = ERC20Pool(factory.deployPool(address(collateral), address(quote), 1e18));
-
-        handler = new SubgraphReplayHandler(pool, quote, collateral, ajna);
+    function setUp() public {
+        // A high starting rate makes it possible for debt to outgrow collateral within a run.
+        handler = _newHandler(
+            uint8(vm.envOr("QUOTE_PRECISION", uint256(18))),
+            uint8(vm.envOr("COLLATERAL_PRECISION", uint256(18))),
+            1e18
+        );
         handler.seed();
         handler.assertTotals();
         handler.assertMeaning();
 
-        bytes4[] memory selectors = new bytes4[](18);
+        bytes4[] memory selectors = new bytes4[](21);
         selectors[0]  = handler.deposit.selector;
         selectors[1]  = handler.withdraw.selector;
         selectors[2]  = handler.moveQuote.selector;
@@ -572,6 +709,9 @@ contract SubgraphReplayInvariants is StdInvariant, Test {
         selectors[15] = handler.kickCollateral.selector;
         selectors[16] = handler.takeCollateral.selector;
         selectors[17] = handler.unfunded.selector;
+        selectors[18] = handler.renewLoan.selector;
+        selectors[19] = handler.callLoans.selector;
+        selectors[20] = handler.forfeitExit.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
         targetContract(address(handler));
     }
@@ -620,12 +760,12 @@ contract SubgraphReplayInvariants is StdInvariant, Test {
         assertTrue(tight != bytes32(0), "tight loan was not drawn");
         assertGt(handler.seen("DrawDebt.takesOverCollateral"), 0);
 
-        // a loan left to outgrow its collateral: lenders take all of it
+        // An underwater loan with no borrower remainder pays the caller at least 2%, in whole units.
         bytes32 doomed = handler.doDraw(borrower, bucket, 1_000e18, handler.collateralFor(1_000e18, bucket), bytes32(0));
         assertTrue(doomed != bytes32(0), "doomed loan was not drawn");
         handler.doAdvance(400 days);
         assertTrue(handler.doCall(caller, doomed), "undercollateralized loan could not be called");
-        assertGt(handler.seen("LoanCalled.lendersTakeAll"), 0);
+        assertGt(handler.seen("LoanCalled.floor"), 0);
 
         // lender collateral outside the exit queue
         assertTrue(handler.doAddCollateral(caller, bucket, 5e18 + 123), "collateral could not be added");
@@ -639,5 +779,146 @@ contract SubgraphReplayInvariants is StdInvariant, Test {
 
         handler.assertTotals();
         handler.assertMeaning();
+        _renewAndCallAcrossBuckets();
+        _mixedClaims(true);
+        _mixedClaims(false);
+        _forfeitAndSweepBucket();
+        _forfeitAndSweepEscrow();
+        _zeroPaymentBurn();
+        _dustCallFees();
+    }
+
+    function _renewAndCallAcrossBuckets() internal {
+        SubgraphReplayHandler h = _newHandler(handler.quote().decimals(), handler.collateral().decimals(), 0.05e18);
+        address lender = h.actors(0);
+        address caller = h.actors(3);
+        for (uint256 i; i < 3; ++i) assertTrue(h.doDeposit(lender, h.index(i), 1_000e18));
+        h.doAdvance(2 * DEPOSIT_MATURITY_EPOCH);
+        bytes32 first = h.doDraw(h.actors(1), 4156, 1_000e18, 2_000e18, bytes32(0));
+        bytes32 second = h.doDraw(h.actors(2), 4900, 100e18, h.collateralFor(100e18, 4900), bytes32(0));
+        assertNotEq(second, bytes32(0));
+        assertEq(h.doImproveLoan(caller, second, 2550), second);
+        assertEq(h.seen("ImproveLoan"), 1);
+        bytes32 replacement = h.doRenew(first, 0);
+        assertEq(h.seen("renewLoan.cashless"), 1);
+        h.doAdvance(7 days);
+        // Once the bucket is fully lent, the margin on accrued interest must be repaid on renewal.
+        bytes32[] memory ids = new bytes32[](2);
+        ids[0] = h.doRenew(replacement, type(uint256).max);
+        ids[1] = second;
+        assertEq(h.seen("renewLoan.paid"), 1);
+        assertEq(h.seen("RepayDebt.repay"), 1);
+        assertTrue(h.doMark(lender, 4156));
+        assertTrue(h.doMark(lender, 2550));
+        h.doAdvance(31 days);
+        assertTrue(h.doBatch(caller, ids));
+        assertEq(h.seen("LoanCalled"), 2);
+        h.assertMeaning();
+    }
+
+    // At par, the first lender's 1,000 LP are funded by 500 quote and 500 collateral.
+    // A partial claim in either token leaves the mark intact. Reuse the place in this same block.
+    function _mixedClaims(bool quoteFirst_) internal {
+        SubgraphReplayHandler h = _newHandler(handler.quote().decimals(), handler.collateral().decimals(), 0.05e18);
+        address lender = h.actors(0);
+        uint256 bucket = 4156;
+        assertTrue(h.doDeposit(lender, bucket, 1_000e18));
+        h.doAdvance(2 * DEPOSIT_MATURITY_EPOCH);
+        assertNotEq(h.doDraw(h.actors(2), bucket, 500e18, 1_000e18, bytes32(0)), bytes32(0));
+        assertTrue(h.doAddCollateral(h.actors(1), bucket, 1_000e18));
+        assertTrue(h.doMark(lender, bucket));
+        if (quoteFirst_) {
+            assertTrue(h.doWithdraw(lender, bucket, 100e18));
+            assertTrue(h.doRemoveCollateral(lender, bucket, type(uint256).max));
+            assertTrue(h.doWithdraw(lender, bucket, type(uint256).max));
+        } else {
+            assertTrue(h.doRemoveCollateral(lender, bucket, 100e18));
+            assertTrue(h.doWithdraw(lender, bucket, type(uint256).max));
+            assertTrue(h.doRemoveCollateral(lender, bucket, type(uint256).max));
+        }
+        assertEq(h.seen("Exit.partialClaim"), 2);
+        assertEq(h.pool().bucketMarkedLenders(bucket), 0);
+        assertTrue(h.doDeposit(lender, bucket, 100e18));
+        assertTrue(h.doMark(lender, bucket));
+        assertEq(h.seen("MarkForWithdrawal"), 2);
+        h.assertMeaning();
+    }
+
+    // Coarse token cases from ERC20PoolForfeitExitTest and ERC20PoolLenderExitDustTest.
+    // Each uses a fixed precision to reproduce a particular boundary in whole token units.
+    function _forfeitAndSweepBucket() internal {
+        SubgraphReplayHandler h = _newHandler(6, 6, 0.05e18);
+        address lender = h.actors(0);
+        uint256 bucket = 1386;
+        uint256 debt = 50 * h.quoteScale();
+        assertTrue(h.doDeposit(lender, bucket, debt));
+        h.doAdvance(2 * DEPOSIT_MATURITY_EPOCH);
+        bytes32 id = h.doDraw(h.actors(1), bucket, debt, h.collateralScale(), bytes32(0));
+        h.doAdvance(31 days);
+        assertTrue(h.doCall(h.actors(2), id));
+        assertTrue(h.doMark(lender, bucket));
+        assertTrue(h.doForfeit(lender, bucket));
+        assertEq(h.seen("ExitQueueFunded.zero"), 1);
+        assertEq(h.seen("ExitRemainderToSurplus.collateral"), 1);
+        assertEq(h.seen("ExitForfeited"), 1);
+        h.assertMeaning();
+    }
+
+    function _forfeitAndSweepEscrow() internal {
+        SubgraphReplayHandler h = _newHandler(18, 8, 0.05e18);
+        uint256 bucket = 1987;
+        assertTrue(h.doDeposit(h.actors(0), bucket, 6_000e18));
+        assertTrue(h.doDeposit(h.actors(1), bucket, 4_000e18));
+        h.doAdvance(2 * DEPOSIT_MATURITY_EPOCH);
+        bytes32 id = h.doDraw(h.actors(2), bucket, 10_000e18, 1e18, bytes32(0));
+        h.doAdvance(31 days);
+        assertTrue(h.doMark(h.actors(0), bucket));
+        assertTrue(h.doMark(h.actors(1), bucket));
+        assertTrue(h.doCall(h.actors(3), id));
+        for (uint256 i; i < 2; ++i) assertTrue(h.doRemoveCollateral(h.actors(i), bucket, type(uint256).max));
+        assertEq(h.seen("Exit.partialClaim"), 2);
+        for (uint256 i; i < 2; ++i) assertTrue(h.doForfeit(h.actors(i), bucket));
+        assertEq(h.seen("ExitForfeited"), 2);
+        assertEq(h.seen("ExitEscrowToSurplus.collateral"), 1);
+        h.assertMeaning();
+    }
+
+    function _zeroPaymentBurn() internal {
+        SubgraphReplayHandler h = _newHandler(6, 18, 0.05e18);
+        address lender = h.actors(0);
+        assertTrue(h.doDeposit(h.actors(1), 2550, 1_000e18));
+        h.doAdvance(2 * DEPOSIT_MATURITY_EPOCH);
+        assertTrue(h.doAddCollateral(lender, 2550, 1));
+        assertTrue(h.doMark(lender, 2550));
+        assertTrue(h.doWithdraw(lender, 2550, type(uint256).max));
+        assertEq(h.seen("Exit.zeroPaymentBurn"), 1);
+        h.assertMeaning();
+    }
+
+    function _dustCallFees() internal {
+        SubgraphReplayHandler h = _newHandler(18, 6, 0.05e18);
+        uint256 unit = h.collateralScale();
+        assertTrue(h.doDeposit(h.actors(0), 4156, 90 * unit));
+        h.doAdvance(2 * DEPOSIT_MATURITY_EPOCH);
+        bytes32[] memory ids = new bytes32[](2);
+        for (uint256 i; i < 2; ++i) ids[i] = h.doDraw(h.actors(1), 4156, 45 * unit, 48 * unit, bytes32(0));
+        h.doAdvance(180 days);
+        assertTrue(h.doBatch(h.actors(2), ids));
+        // Each 48-unit loan rounds to zero independently, even though 96 units would pay one.
+        assertEq(h.seen("LoanCalled.zeroFloor"), 2);
+        h.assertMeaning();
+    }
+
+    function test_subgraph_rejects_unsupported_precisions() external {
+        ERC20PoolFactory factory = new ERC20PoolFactory(address(new Token("Ajna", "AJNA")));
+        address valid = address(new Token("Valid", "OK"));
+        uint8[3] memory invalid = [uint8(0), 5, 19];
+        for (uint256 i; i < invalid.length; ++i) {
+            address token = address(new TokenWithNDecimals("Unsupported", "BAD", invalid[i]));
+            vm.expectRevert(IPoolFactory.DecimalsNotCompliant.selector);
+            factory.deployPool(token, valid, 30 days, 0.05e18);
+            vm.expectRevert(IPoolFactory.DecimalsNotCompliant.selector);
+            factory.deployPool(valid, token, 30 days, 0.05e18);
+        }
     }
 }

@@ -6,40 +6,9 @@
         "name": "ajna_",
         "type": "address",
         "internalType": "address"
-      },
-      {
-        "name": "loanTerm_",
-        "type": "uint256",
-        "internalType": "uint256"
       }
     ],
     "stateMutability": "nonpayable"
-  },
-  {
-    "type": "function",
-    "name": "MAX_LOAN_TERM",
-    "inputs": [],
-    "outputs": [
-      {
-        "name": "",
-        "type": "uint256",
-        "internalType": "uint256"
-      }
-    ],
-    "stateMutability": "view"
-  },
-  {
-    "type": "function",
-    "name": "MIN_LOAN_TERM",
-    "inputs": [],
-    "outputs": [
-      {
-        "name": "",
-        "type": "uint256",
-        "internalType": "uint256"
-      }
-    ],
-    "stateMutability": "view"
   },
   {
     "type": "function",
@@ -69,6 +38,11 @@
         "internalType": "address"
       },
       {
+        "name": "loanTerm_",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
         "name": "interestRate_",
         "type": "uint256",
         "internalType": "uint256"
@@ -96,6 +70,11 @@
         "name": "quote_",
         "type": "address",
         "internalType": "address"
+      },
+      {
+        "name": "loanTerm_",
+        "type": "uint256",
+        "internalType": "uint256"
       }
     ],
     "outputs": [
@@ -167,16 +146,22 @@
   },
   {
     "type": "function",
-    "name": "loanTerm",
-    "inputs": [],
-    "outputs": [
+    "name": "isSupportedLoanTerm",
+    "inputs": [
       {
-        "name": "",
+        "name": "loanTerm_",
         "type": "uint256",
         "internalType": "uint256"
       }
     ],
-    "stateMutability": "view"
+    "outputs": [
+      {
+        "name": "",
+        "type": "bool",
+        "internalType": "bool"
+      }
+    ],
+    "stateMutability": "pure"
   },
   {
     "type": "event",
@@ -199,13 +184,19 @@
         "type": "address",
         "indexed": true,
         "internalType": "address"
+      },
+      {
+        "name": "loanTerm_",
+        "type": "uint256",
+        "indexed": false,
+        "internalType": "uint256"
       }
     ],
     "anonymous": false
   },
   {
     "type": "error",
-    "name": "CreateFail",
+    "name": "DataTooLarge",
     "inputs": []
   },
   {

@@ -1,5 +1,5 @@
 import { afterEach, assert, beforeEach, clearStore, describe, test } from "matchstick-as/assembly/index"
-import { Address, BigInt } from "@graphprotocol/graph-ts"
+import { Address, BigInt, Bytes } from "@graphprotocol/graph-ts"
 
 import { handleIncreaseLPAllowance, handleTransferLP } from "../src/mappings/erc-20-pool"
 import {
@@ -12,7 +12,8 @@ import {
   handleRedeemPosition,
   handleTransfer
 } from "../src/mappings/position-manager"
-import { Deployment, allDeployments } from "../src/utils/deployments"
+import { PositionLend, PoolFactory } from "../generated/schema"
+import { Deployment, allDeployments, MULTI_TERM } from "../src/utils/deployments"
 import { getBucketId } from "../src/utils/pool/bucket"
 import { getLendId } from "../src/utils/pool/lend"
 import { getPositionId, getPositionLendId } from "../src/utils/position"
@@ -27,6 +28,7 @@ import {
   mockBucketInfoReverts,
   mockPoolBucketBalances,
   mockPoolBucketRateReverts,
+  mockPoolBucketBalancesRevert,
   mockLender,
   mockLoanTerm,
   unmarkedLender
@@ -66,6 +68,12 @@ const INDEX = 2550
 const OTHER_INDEX = 2600
 const EMPTY_INDEX = 2700
 
+function assertDepositTime(id: string, historical: BigInt): void {
+  const timestamp = PositionLend.load(Bytes.fromHexString(id))!.depositTime
+  if (deployment().version == MULTI_TERM) assert.assertTrue(timestamp === null)
+  else assert.bigIntEquals(timestamp!, historical)
+}
+
 function deployment(): Deployment {
   return allDeployments()[0]
 }
@@ -96,10 +104,11 @@ function mockLenderIn(index: i32, lender: Address, state: LenderState): void {
 }
 
 // a bucket holding only quote, whose LP is worth `exchangeRate` quote each
-function mockBucket(index: i32, deposit: BigInt, exchangeRate: BigInt): void {
+function mockBucket(index: i32, supply: BigInt, exchangeRate: BigInt): void {
   const bucket = new BucketState()
-  bucket.deposit = deposit
-  bucket.lp = deposit
+  const offset = BigInt.fromI32(100000000)
+  bucket.deposit = supply.plus(offset).times(exchangeRate).div(wad(1)).minus(offset)
+  bucket.lp = supply
   bucket.exchangeRate = exchangeRate
   mockBucketInfo(deployment().poolInfoUtils, POOL, index, bucket)
 }
@@ -253,7 +262,11 @@ describe("PositionManager positions", () => {
     // the manager's entity points at its factory, which is created for it
     assert.fieldEquals("PositionManager", manager().toHexString(), "factory", deployment().factory.toHexString())
     assert.fieldEquals("PositionManager", manager().toHexString(), "positionCount", "0")
-    assert.fieldEquals("PoolFactory", deployment().factory.toHexString(), "loanTerm", "2592000")
+    if (deployment().version == MULTI_TERM) {
+      assert.assertTrue(PoolFactory.load(deployment().factory)!.loanTerm === null)
+    } else {
+      assert.fieldEquals("PoolFactory", deployment().factory.toHexString(), "loanTerm", "2592000")
+    }
     assert.fieldEquals("PoolFactory", deployment().factory.toHexString(), "poolCount", "0")
 
     // the factory's first pool then finds that PoolFactory
@@ -369,7 +382,7 @@ describe("PositionManager LP", () => {
     assert.fieldEquals("PositionLend", lendId, "lpb", "100")
     assert.fieldEquals("PositionLend", lendId, "lpbValueInQuote", "100")
     // the deposit time is the one the manager took over from the owner, not the time of the event
-    assert.fieldEquals("PositionLend", lendId, "depositTime", blockTimestamp(90).toString())
+    assertDepositTime(lendId, blockTimestamp(90))
     assert.fieldEquals("PositionLend", lendId, "updatedAtBlockNumber", "102")
     assert.fieldEquals("PositionLend", lendId, "updatedAtTimestamp", blockTimestamp(102).toString())
 
@@ -377,7 +390,7 @@ describe("PositionManager LP", () => {
     assert.fieldEquals("PositionLend", otherLendId, "bucket", bucketId(POOL, OTHER_INDEX))
     assert.fieldEquals("PositionLend", otherLendId, "lpb", "40.5")
     assert.fieldEquals("PositionLend", otherLendId, "lpbValueInQuote", "50.625")
-    assert.fieldEquals("PositionLend", otherLendId, "depositTime", blockTimestamp(95).toString())
+    assertDepositTime(otherLendId, blockTimestamp(95))
 
     assert.notInStore("PositionLend", positionLendId(manager(), TOKEN_ID, EMPTY_INDEX))
     assert.entityCount("PositionLend", 2)
@@ -407,7 +420,7 @@ describe("PositionManager LP", () => {
     const lendId = positionLendId(manager(), TOKEN_ID, INDEX)
     assert.fieldEquals("PositionLend", lendId, "lpb", "150")
     assert.fieldEquals("PositionLend", lendId, "lpbValueInQuote", "165")
-    assert.fieldEquals("PositionLend", lendId, "depositTime", blockTimestamp(103).toString())
+    assertDepositTime(lendId, blockTimestamp(103))
     assert.fieldEquals("PositionLend", lendId, "updatedAtBlockNumber", "104")
     assert.entityCount("PositionLend", 1)
     assert.entityCount("MemorializePosition", 2)
@@ -432,7 +445,7 @@ describe("PositionManager LP", () => {
     assert.fieldEquals("PositionLend", toLendId, "bucket", bucketId(POOL, OTHER_INDEX))
     assert.fieldEquals("PositionLend", toLendId, "lpb", "50")
     assert.fieldEquals("PositionLend", toLendId, "lpbValueInQuote", "60")
-    assert.fieldEquals("PositionLend", toLendId, "depositTime", blockTimestamp(103).toString())
+    assertDepositTime(toLendId, blockTimestamp(103))
     assert.entityCount("PositionLend", 2)
 
     const moveId = eventEntityId(event)
@@ -511,7 +524,7 @@ describe("PositionManager LP", () => {
   test("uses the pool's current quote value when the bucket reader is unavailable", () => {
     mint(manager(), POOL, TOKEN_ID, LENDER, 101)
     mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
-    mockPoolBucketBalances(POOL, INDEX, wad(100), wad(0), wad(200), wad(2))
+    mockPoolBucketBalances(POOL, INDEX, wad(100), wad(0), wadOf("200.0000000001"), wad(2))
     mockPositionLp(INDEX, wad(10), 102)
     handleMemorializePosition(createMemorializePositionEvent(manager(), 102, 0, LENDER, TOKEN_ID, [INDEX]))
     const id = positionLendId(manager(), TOKEN_ID, INDEX)
@@ -523,7 +536,8 @@ describe("PositionManager LP", () => {
     assert.fieldEquals("PositionLend", id, "lpbValueInQuote", "30")
 
     mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
-    mockPoolBucketBalances(POOL, INDEX, wad(100), wad(2), wad(0), wad(4))
+    // The previously observed price is fixed by the bucket index. Use it with current balances.
+    mockPoolBucketBalances(POOL, INDEX, wad(100), wadOf("400.0000000003"), wad(0), wad(4))
     handleMemorializePosition(createMemorializePositionEvent(manager(), 104, 0, LENDER, TOKEN_ID, [INDEX]))
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "updatedAtBlockNumber", "103")
     assert.fieldEquals("PositionLend", id, "lpbValueInQuote", "40")
@@ -533,7 +547,7 @@ describe("PositionManager LP", () => {
   test("keeps the LP balance and dates the last quote value when both pricing routes fail", () => {
     mint(manager(), POOL, TOKEN_ID, LENDER, 101)
     mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
-    mockPoolBucketBalances(POOL, INDEX, wad(100), wad(0), wad(200), wad(2))
+    mockPoolBucketBalances(POOL, INDEX, wad(100), wad(1), wad(0), wad(2))
     mockPoolBucketRateReverts(POOL, INDEX)
     mockPositionLp(INDEX, wad(10), 102)
     handleMemorializePosition(createMemorializePositionEvent(manager(), 102, 0, LENDER, TOKEN_ID, [INDEX]))
@@ -545,6 +559,7 @@ describe("PositionManager LP", () => {
     mockBucket(INDEX, wad(1000), wad(3))
     handleMemorializePosition(createMemorializePositionEvent(manager(), 103, 0, LENDER, TOKEN_ID, [INDEX]))
     mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    mockPoolBucketBalancesRevert(POOL, INDEX)
     mockPositionLp(INDEX, wad(20), 104)
     handleMemorializePosition(createMemorializePositionEvent(manager(), 104, 0, LENDER, TOKEN_ID, [INDEX]))
     assert.fieldEquals("PositionLend", id, "lpb", "20")
@@ -581,7 +596,9 @@ describe("PositionManager LP", () => {
     handleMemorializePosition(createMemorializePositionEvent(manager(), 102, 1, LENDER, TOKEN_ID, [INDEX]))
 
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "deposit", "0")
-    assert.fieldEquals("PositionLend", positionLendId(manager(), TOKEN_ID, INDEX), "lpbValueInQuote", "20")
+    // With a gain the virtual offset on both sides reduces the redeemable worth.
+    const value = deployment().version == MULTI_TERM ? "19.9999999999" : "20"
+    assert.fieldEquals("PositionLend", positionLendId(manager(), TOKEN_ID, INDEX), "lpbValueInQuote", value)
   })
 
   test("reads a position's LP in a bucket once per block", () => {
@@ -634,7 +651,7 @@ describe("PositionManager LP", () => {
     assert.fieldEquals("PositionLend", positionLendId(manager(), TOKEN_ID, INDEX), "lpb", "100")
     const otherLendId = positionLendId(manager(), otherToken, INDEX)
     assert.fieldEquals("PositionLend", otherLendId, "lpb", "50")
-    assert.fieldEquals("PositionLend", otherLendId, "depositTime", blockTimestamp(95).toString())
+    assertDepositTime(otherLendId, blockTimestamp(95))
     assert.entityCount("Lend", 1)
     assert.entityCount("PositionLend", 2)
 

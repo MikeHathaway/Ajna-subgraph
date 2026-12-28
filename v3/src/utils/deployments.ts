@@ -3,22 +3,22 @@ import { Address, log } from "@graphprotocol/graph-ts"
 import { Pool } from "../../generated/schema"
 import {
   FACTORIES,
-  LEGACY_POOLS,
+  POOL_VERSIONS,
   POOL_INFO_UTILS,
   POOL_INFO_UTILS_MULTICALL,
   POSITION_MANAGERS
 } from "../config/deployments"
 
-// Ajna v3 has one pool factory per loan term, each with its own PositionManager, so a network can
-// hold several deployments. Nothing here may assume there is only one: a handler finds its
-// deployment from the address that emitted the event, or from the pool's factory.
+// A factory, its manager and both readers must be selected together by emitter.
+export const MULTI_TERM = "c31e2286"
+export const NOVEMBER = "da4d2560"
 export class Deployment {
   constructor(
     public factory: Address,
     public positionManager: Address,
     public poolInfoUtils: Address,
     public poolInfoUtilsMulticall: Address,
-    public isLegacy: boolean
+    public version: string
   ) {}
 }
 
@@ -28,7 +28,7 @@ function deploymentAt(i: i32): Deployment {
     Address.fromString(POSITION_MANAGERS[i]),
     Address.fromString(POOL_INFO_UTILS[i]),
     Address.fromString(POOL_INFO_UTILS_MULTICALL[i]),
-    LEGACY_POOLS[i]
+    POOL_VERSIONS[i]
   )
 }
 

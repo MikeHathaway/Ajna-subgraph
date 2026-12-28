@@ -6,8 +6,11 @@ import {
   handleAddQuoteToken,
   handleBucketBankruptcy,
   handleDrawDebt,
+  handleExitEscrowToSurplus,
+  handleExitForfeited,
   handleExitQueueFunded,
   handleExitRemainderToSurplus,
+  handleLegacyExitRemainderToSurplus,
   handleLoanCalled,
   handleLoanClosed,
   handleMarkForWithdrawal,
@@ -32,8 +35,11 @@ import {
   createAddQuoteTokenEvent,
   createBucketBankruptcyEvent,
   createDrawDebtEvent,
+  createExitEscrowToSurplusEvent,
+  createExitForfeitedEvent,
   createExitQueueFundedEvent,
   createExitRemainderToSurplusEvent,
+  createLegacyExitRemainderToSurplusEvent,
   createLoanCalledEvent,
   createLoanClosedEvent,
   createMarkForWithdrawalEvent,
@@ -128,6 +134,57 @@ function markAndFund1000(): void {
   mockLenderState(LENDER, markedLender(wad(1000), wad(0), wad(0), wad(1000), blockTimestamp(101)))
   handleExitQueueFunded(createExitQueueFundedEvent(POOL, 102, 0, INDEX, wad(1000), wad(1000), wad(0), wad(1000)))
   handleMarkQuoteForWithdrawal(createMarkQuoteForWithdrawalEvent(POOL, 102, 1, LENDER, INDEX, wad(1000), wad(0)))
+}
+
+function exercisePartialClaims(quoteFirst: boolean): void {
+  deposit1000()
+  mockPool(wad(700), wad(300))
+  mockBucket(wad(700), wad(700), wad(0), wad(700))
+  mockLenderState(LENDER, markedLender(wad(1000), wad(700), wad(700), wad(300), blockTimestamp(101)))
+  handleExitQueueFunded(createExitQueueFundedEvent(POOL, 102, 0, INDEX, wad(300), wad(300), wad(0), wad(300)))
+  handleMarkForWithdrawal(createMarkForWithdrawalEvent(POOL, 102, 1, LENDER, INDEX, LENDER, wad(1000), wad(0)))
+  mockLenderState(OTHER_LENDER, unmarkedLender(wad(200), wad(200), blockTimestamp(103)))
+  const checkpoint = createExitQueueFundedEvent(POOL, 103, 0, INDEX, wad(200), wad(0), wad(2), wad(500))
+  handleExitQueueFunded(checkpoint)
+  handleAddCollateral(createAddCollateralEvent(POOL, 103, 1, OTHER_LENDER, INDEX, wad(2), wad(200)))
+  assert.fieldEquals("ExitQueueFunded", eventEntityId(checkpoint), "queueStartWad", wad(300).toString())
+  assert.fieldEquals("ExitQueueFunded", eventEntityId(checkpoint), "cumulativeQuoteWad", wad(300).toString())
+  assert.fieldEquals("ExitQueueFunded", eventEntityId(checkpoint), "cumulativeCollateralWad", wad(2).toString())
+
+  mockPool(wad(700), wad(200))
+  mockLenderState(LENDER, markedLender(wad(1000), wad(500), wad(500), wad(300), blockTimestamp(101)))
+  const quote = createRemoveQuoteTokenEvent(POOL, 104, quoteFirst ? 0 : 1, LENDER, INDEX, wad(100), wad(0))
+  const collateral = createRemoveCollateralEvent(POOL, 104, quoteFirst ? 1 : 0, LENDER, INDEX, wad(1), wad(0))
+  if (quoteFirst) {
+    handleRemoveQuoteToken(quote)
+    handleRemoveCollateral(collateral)
+  } else {
+    handleRemoveCollateral(collateral)
+    handleRemoveQuoteToken(quote)
+  }
+  const place = lendId(LENDER)
+  assert.fieldEquals("ExitQueuePlace", place, "queueStartWad", "0")
+  assert.fieldEquals("ExitQueuePlace", place, "lpbWad", wad(1000).toString())
+  assert.fieldEquals("ExitQueuePlace", place, "claimedQuoteWad", wad(100).toString())
+  assert.fieldEquals("ExitQueuePlace", place, "claimedCollateralWad", wad(1).toString())
+  assert.fieldEquals("Bucket", bucketId(), "escrowQuoteWad", wad(200).toString())
+  assert.fieldEquals("Bucket", bucketId(), "escrowCollateralWad", wad(1).toString())
+
+  // The final payment against the funded prefix burns only that prefix.
+  mockPool(wad(700), wad(0))
+  mockLenderState(LENDER, markedLender(wad(500), wad(500), wad(500), wad(0), blockTimestamp(101)))
+  handleRemoveQuoteToken(createRemoveQuoteTokenEvent(POOL, 105, 0, LENDER, INDEX, wad(200), wad(0)))
+  handleRemoveCollateral(createRemoveCollateralEvent(POOL, 105, 1, LENDER, INDEX, wad(1), wad(500)))
+  assert.fieldEquals("ExitQueuePlace", place, "queueStartWad", wad(500).toString())
+  assert.fieldEquals("ExitQueuePlace", place, "lpbWad", wad(500).toString())
+  assert.fieldEquals("ExitQueuePlace", place, "claimedQuoteWad", "0")
+  assert.fieldEquals("ExitQueuePlace", place, "claimedCollateralWad", "0")
+  assert.fieldEquals("Bucket", bucketId(), "markedLenders", "1")
+  assert.fieldEquals("Bucket", bucketId(), "escrowQuoteWad", "0")
+  assert.fieldEquals("Bucket", bucketId(), "escrowCollateralWad", "0")
+  assert.fieldEquals("Bucket", bucketId(), "fundedQuoteWad", wad(300).toString())
+  assert.fieldEquals("Bucket", bucketId(), "fundedCollateralWad", wad(2).toString())
+  assert.fieldEquals("Pool", POOL.toHexString(), "lenderCollateralWad", "0")
 }
 
 describe("ERC20Pool exit queue", () => {
@@ -276,12 +333,80 @@ describe("ERC20Pool exit queue", () => {
     const snapshot = new PoolSnapshot()
     snapshot.quoteSurplus = wadOf("0.0000001")
     mockPoolSnapshot(deployment().poolInfoUtilsMulticall, POOL, snapshot)
-    const dust = createExitRemainderToSurplusEvent(POOL, 102, 0, INDEX, snapshot.quoteSurplus)
-    handleExitRemainderToSurplus(dust)
+    const dust = createLegacyExitRemainderToSurplusEvent(POOL, 102, 0, INDEX, snapshot.quoteSurplus)
+    handleLegacyExitRemainderToSurplus(dust)
     assert.fieldEquals("ExitRemainderToSurplus", eventEntityId(dust), "quote", "0.0000001")
+    assert.fieldEquals("ExitRemainderToSurplus", eventEntityId(dust), "collateral", "0")
     assert.fieldEquals("Bucket", bucketId(), "escrowQuote", "0")
     assert.fieldEquals("Pool", POOL.toHexString(), "quoteSurplus", "0.0000001")
     assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "1")
+  })
+
+  test("partial quote then collateral payments preserve the cursor until the funded prefix burns", () => {
+    exercisePartialClaims(true)
+  })
+
+  test("partial collateral then quote payments preserve the cursor until the funded prefix burns", () => {
+    exercisePartialClaims(false)
+  })
+
+  test("forfeiture follows tail release and both sweeps without debiting escrow twice", () => {
+    deposit1000()
+    const dust = wadOf("0.0000001")
+    mockPool(wad(0), dust)
+    mockBucket(wad(0), wad(0), wad(0), wad(0))
+    mockLenderState(LENDER, markedLender(wad(1000), wad(1), dust, dust, blockTimestamp(101)))
+    handleExitQueueFunded(createExitQueueFundedEvent(POOL, 102, 0, INDEX, wad(999), dust, wad(0), wad(999)))
+    handleMarkForWithdrawal(createMarkForWithdrawalEvent(POOL, 102, 1, LENDER, INDEX, LENDER, wad(1000), wad(0)))
+    mockLenderState(OTHER_LENDER, new LenderState())
+    handleAddCollateral(createAddCollateralEvent(POOL, 102, 2, OTHER_LENDER, INDEX, dust, wad(0)))
+    mockPool(wad(0), wad(0))
+    mockLenderState(LENDER, new LenderState())
+    const released = createExitQueueFundedEvent(POOL, 103, 0, INDEX, wad(1), wad(0), wad(0), wad(1000))
+    handleExitQueueFunded(released)
+    const orphan = createExitRemainderToSurplusEvent(POOL, 103, 1, INDEX, dust, dust)
+    handleExitRemainderToSurplus(orphan)
+    assert.fieldEquals("ExitRemainderToSurplus", eventEntityId(orphan), "collateral", "0.0000001")
+    assert.fieldEquals("Bucket", bucketId(), "escrowQuoteWad", dust.toString())
+    const sweep = createExitEscrowToSurplusEvent(POOL, 103, 2, INDEX, dust, wad(0))
+    handleExitEscrowToSurplus(sweep)
+    const forfeited = createExitForfeitedEvent(POOL, 103, 3, LENDER, INDEX, wad(1000), dust)
+    handleExitForfeited(forfeited)
+    assert.fieldEquals("ExitQueueFunded", eventEntityId(released), "isGiveUp", "true")
+    assert.fieldEquals("ExitEscrowToSurplus", eventEntityId(sweep), "quote", "0.0000001")
+    assert.fieldEquals("ExitForfeited", eventEntityId(forfeited), "worth", "0.0000001")
+    assert.fieldEquals("Bucket", bucketId(), "markedLenders", "0")
+    assert.fieldEquals("Bucket", bucketId(), "queueHeadWad", wad(1000).toString())
+    assert.fieldEquals("Bucket", bucketId(), "escrowQuoteWad", "0")
+    assert.fieldEquals("Pool", POOL.toHexString(), "lenderCollateralWad", "0")
+    assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "4")
+    assert.fieldEquals("Account", LENDER.toHexString(), "txCount", "3")
+    assert.notInStore("ExitQueuePlace", lendId(LENDER))
+  })
+
+  test("a residual collateral sweep precedes the final payout and same-block re-mark", () => {
+    deposit1000()
+    const dust = wadOf("0.0000001")
+    mockPool(wad(1000), wad(0))
+    mockBucket(wad(1000), wad(1000), wad(0), wad(1000))
+    mockLenderState(LENDER, markedLender(wad(500), wad(0), wad(0), wad(500), blockTimestamp(102)))
+    mockLenderState(OTHER_LENDER, unmarkedLender(wad(1000), wad(1000), blockTimestamp(102)))
+    handleMarkForWithdrawal(createMarkForWithdrawalEvent(POOL, 102, 0, LENDER, INDEX, LENDER, wad(1000), wad(0)))
+    handleExitQueueFunded(createExitQueueFundedEvent(POOL, 102, 1, INDEX, wad(1000), wad(0), wad(10).plus(dust), wad(1000)))
+    handleAddCollateral(createAddCollateralEvent(POOL, 102, 2, OTHER_LENDER, INDEX, wad(10).plus(dust), wad(1000)))
+    handleExitEscrowToSurplus(createExitEscrowToSurplusEvent(POOL, 102, 3, INDEX, wad(0), dust))
+    assert.fieldEquals("Bucket", bucketId(), "escrowCollateralWad", wad(10).toString())
+    assert.fieldEquals("Pool", POOL.toHexString(), "lenderCollateralWad", wad(10).toString())
+    handleRemoveCollateral(createRemoveCollateralEvent(POOL, 102, 4, LENDER, INDEX, wad(10), wad(1000)))
+    assert.fieldEquals("Bucket", bucketId(), "markedLenders", "0")
+    assert.fieldEquals("Bucket", bucketId(), "escrowCollateralWad", "0")
+    assert.fieldEquals("Pool", POOL.toHexString(), "lenderCollateralWad", "0")
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 102, 5, LENDER, INDEX, wad(500), wad(500)))
+    handleExitQueueFunded(createExitQueueFundedEvent(POOL, 102, 6, INDEX, wad(500), wad(500), wad(0), wad(1500)))
+    handleMarkForWithdrawal(createMarkForWithdrawalEvent(POOL, 102, 7, LENDER, INDEX, LENDER, wad(500), wad(1000)))
+    assert.fieldEquals("Bucket", bucketId(), "markedLenders", "1")
+    assert.fieldEquals("ExitQueuePlace", lendId(LENDER), "queueStartWad", wad(1000).toString())
+    assert.fieldEquals("ExitQueuePlace", lendId(LENDER), "claimedCollateralWad", "0")
   })
 
   test("MarkQuoteForWithdrawal gives each lender a place at the back of the queue", () => {
@@ -518,6 +643,45 @@ describe("ERC20Pool exit queue", () => {
     assert.fieldEquals("ExitQueuePlace", lendId(LENDER), "lpb", "1000")
   })
 
+  test("repeated funding before a mark preserves one wei of collateral after a large payout", () => {
+    const principal = BigInt.fromString("100000000000000000000000000000000000")
+    const one = BigInt.fromI32(1)
+    const unitLP = BigInt.fromI32(100)
+    const collateral = principal.plus(one)
+    const collateralLP = collateral.times(unitLP)
+    const lp = collateralLP.plus(wad(300))
+    mockPool(wad(300), wad(0))
+    mockBucket(wad(300), lp, collateral, wad(0))
+    mockLenderState(LENDER, unmarkedLender(lp, lp, blockTimestamp(101)))
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 101, 0, LENDER, INDEX, wad(300), wad(300)))
+    handleAddCollateral(createAddCollateralEvent(POOL, 101, 1, LENDER, INDEX, collateral, collateralLP))
+
+    mockPool(wad(0), wad(300))
+    mockBucket(wad(0), wad(0), wad(0), wad(0))
+    mockLenderState(LENDER, markedLender(lp, wad(0), wad(0), lp, blockTimestamp(101)))
+    const firstLP = principal.times(unitLP)
+    handleExitQueueFunded(createExitQueueFundedEvent(POOL, 102, 0, INDEX, wad(200), wad(200), wad(0), wad(200)))
+    handleExitQueueFunded(createExitQueueFundedEvent(POOL, 102, 1, INDEX, firstLP, wad(0), principal, firstLP.plus(wad(200))))
+    handleExitQueueFunded(createExitQueueFundedEvent(POOL, 102, 2, INDEX, wad(100), wad(100), wad(0), lp.minus(unitLP)))
+    const last = createExitQueueFundedEvent(POOL, 102, 3, INDEX, unitLP, wad(0), one, lp)
+    handleExitQueueFunded(last)
+    handleMarkForWithdrawal(createMarkForWithdrawalEvent(POOL, 102, 4, LENDER, INDEX, LENDER, lp, wad(0)))
+    assert.entityCount("ExitQueueFunded", 4)
+    assert.fieldEquals("ExitQueueFunded", eventEntityId(last), "queueStartWad", lp.minus(unitLP).toString())
+    assert.fieldEquals("ExitQueueFunded", eventEntityId(last), "cumulativeQuoteWad", wad(300).toString())
+    assert.fieldEquals("ExitQueueFunded", eventEntityId(last), "cumulativeCollateralWad", collateral.toString())
+    assert.fieldEquals("Bucket", bucketId(), "markedLenders", "1")
+    assert.fieldEquals("Bucket", bucketId(), "queueHeadWad", lp.toString())
+    assert.fieldEquals("Bucket", bucketId(), "queueTailWad", lp.toString())
+
+    mockLenderState(LENDER, markedLender(lp, wad(0), wad(0), wad(300).plus(unitLP), blockTimestamp(101)))
+    handleRemoveCollateral(createRemoveCollateralEvent(POOL, 103, 0, LENDER, INDEX, principal, wad(0)))
+    assert.fieldEquals("Pool", POOL.toHexString(), "lenderCollateralWad", "1")
+    assert.fieldEquals("Bucket", bucketId(), "escrowCollateralWad", "1")
+    assert.fieldEquals("Bucket", bucketId(), "escrowQuoteWad", wad(300).toString())
+    assert.fieldEquals("ExitQueuePlace", lendId(LENDER), "claimedCollateralWad", principal.toString())
+  })
+
   test("a long queue records single-wei funding and marks", () => {
     const previous = BigInt.fromString("100000000000000000000000000000000000")
     const one = BigInt.fromI32(1)
@@ -533,11 +697,17 @@ describe("ERC20Pool exit queue", () => {
     mockPool(one, previous.plus(one))
     mockBucket(one, one, zero, one)
     mockLenderState(OTHER_LENDER, markedLender(two, one, one, one, blockTimestamp(101)))
-    handleExitQueueFunded(createExitQueueFundedEvent(POOL, 103, 0, INDEX, one, one, zero, previous.plus(one)))
+    const funded = createExitQueueFundedEvent(POOL, 103, 0, INDEX, one, one, zero, previous.plus(one))
+    handleExitQueueFunded(funded)
     handleMarkForWithdrawal(createMarkForWithdrawalEvent(POOL, 103, 1, OTHER_LENDER, INDEX, OTHER_LENDER, two, previous))
     assert.fieldEquals("ExitQueuePlace", lendId(OTHER_LENDER), "queueStartWad", previous.toString())
     assert.fieldEquals("Bucket", bucketId(), "queueHeadWad", previous.plus(one).toString())
     assert.fieldEquals("Bucket", bucketId(), "queueTailWad", previous.plus(two).toString())
+    assert.fieldEquals("Bucket", bucketId(), "escrowQuoteWad", previous.plus(one).toString())
+    assert.fieldEquals("Bucket", bucketId(), "fundedQuoteWad", previous.plus(one).toString())
+    assert.fieldEquals("ExitQueueFunded", eventEntityId(funded), "queueHeadWad", previous.plus(one).toString())
+    assert.fieldEquals("ExitQueueFunded", eventEntityId(funded), "queueStartWad", previous.toString())
+    assert.fieldEquals("ExitQueueFunded", eventEntityId(funded), "cumulativeQuoteWad", previous.plus(one).toString())
 
     mockPool(zero, previous.plus(one))
     mockBucket(zero, zero, zero, zero)

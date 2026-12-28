@@ -1,5 +1,5 @@
 import { afterEach, assert, beforeEach, clearStore, createMockedFunction, describe, test } from "matchstick-as/assembly/index"
-import { Address, BigInt, ethereum } from "@graphprotocol/graph-ts"
+import { Address, BigInt, Bytes, ethereum } from "@graphprotocol/graph-ts"
 
 import {
   handleAddCollateral,
@@ -17,14 +17,14 @@ import {
   handleTransferLP,
   handleUpdateInterestRate
 } from "../src/mappings/erc-20-pool"
-import { handlePoolCreated } from "../src/mappings/erc-20-pool-factory"
-import { Deployment, allDeployments } from "../src/utils/deployments"
+import { Lend } from "../generated/schema"
+import { Deployment, allDeployments, MULTI_TERM } from "../src/utils/deployments"
 import { getBucketId } from "../src/utils/pool/bucket"
 import { getLendId } from "../src/utils/pool/lend"
 import { getAllowanceId, getAllowanceListId } from "../src/utils/pool/lp-allowances"
 import { getLPTransferorId } from "../src/utils/pool/lp-transferors"
 import { THIRTY_DAYS, blockTimestamp, eventEntityId, testAddress, wad } from "./utils/common"
-import { createPool, createPoolCreatedEvent } from "./utils/erc-20-pool-factory-utils"
+import { createPool, createPoolCreatedEvent, dispatchPoolCreated } from "./utils/erc-20-pool-factory-utils"
 import {
   createAddCollateralEvent,
   createAddQuoteTokenEvent,
@@ -76,6 +76,12 @@ const INDEX = 2550
 const OTHER_INDEX = 2600
 
 const FIVE_PERCENT = BigInt.fromString("50000000000000000")
+
+function assertDepositTime(id: string, historical: BigInt): void {
+  const timestamp = Lend.load(Bytes.fromHexString(id))!.depositTime
+  if (deployment().version == MULTI_TERM) assert.assertTrue(timestamp === null)
+  else assert.bigIntEquals(timestamp!, historical)
+}
 
 function deployment(): Deployment {
   return allDeployments()[0]
@@ -172,6 +178,29 @@ describe("ERC20Pool lender events", () => {
     clearStore()
   })
 
+  test("a failed projection preserves its own balances and block while the checkpoint advances", () => {
+    if (deployment().version != MULTI_TERM) return
+    depositQuote(wad(1000), 101)
+    const id = bucketId(POOL, INDEX)
+    assert.fieldEquals("Bucket", id, "projectedAtBlockNumber", "101")
+    const bucket = quoteBucket(wad(1500), wad(1500))
+    bucket.t0debt = wad(200)
+    mockBucket(INDEX, bucket)
+    mockLenderIn(INDEX, LENDER, unmarkedLender(wad(1500), wad(1500), blockTimestamp(102)))
+    createMockedFunction(POOL, "bucketDepositAt", "bucketDepositAt(uint256,uint256):(uint256,uint256,uint256,uint256)")
+      .withArgs([ethereum.Value.fromUnsignedBigInt(BigInt.fromI32(INDEX)), ethereum.Value.fromUnsignedBigInt(wad(1))])
+      .reverts()
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 102, 0, LENDER, INDEX, wad(500), wad(500)))
+    assert.fieldEquals("Bucket", id, "projectedAtBlockNumber", "101")
+    assert.fieldEquals("Bucket", id, "projectedDeposit", "1000")
+    assert.fieldEquals("Bucket", id, "projectedLent", "0")
+    assert.fieldEquals("Bucket", id, "updatedAtBlockNumber", "102")
+    assert.fieldEquals("Bucket", id, "deposit", "1500")
+    depositQuote(wad(1600), 103)
+    assert.fieldEquals("Bucket", id, "projectedAtBlockNumber", "103")
+    assert.fieldEquals("Bucket", id, "projectedDeposit", "1600")
+  })
+
   test("AddQuoteToken records the deposit and refreshes the pool, bucket and lend", () => {
     const snapshot = new PoolSnapshot()
     snapshot.poolSize = wad(1000)
@@ -265,7 +294,7 @@ describe("ERC20Pool lender events", () => {
     assert.fieldEquals("Lend", lend, "account", LENDER.toHexString())
     assert.fieldEquals("Lend", lend, "lpb", "400")
     assert.fieldEquals("Lend", lend, "lpbValueInQuote", "500")
-    assert.fieldEquals("Lend", lend, "depositTime", blockTimestamp(101).toString())
+    assertDepositTime(lend, blockTimestamp(101))
     assert.fieldEquals("Lend", lend, "marked", "false")
     assert.fieldEquals("Lend", lend, "liveLpb", "400")
     assert.fieldEquals("Lend", lend, "fundedValueInQuote", "0")
@@ -331,7 +360,7 @@ describe("ERC20Pool lender events", () => {
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "600")
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpbValueInQuote", "600")
     // a withdrawal does not move the deposit time
-    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "depositTime", blockTimestamp(101).toString())
+    assertDepositTime(lendId(POOL, INDEX, LENDER), blockTimestamp(101))
     assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "deposit", "600")
 
     // the rest
@@ -411,7 +440,7 @@ describe("ERC20Pool lender events", () => {
     assert.fieldEquals("Lend", lendId(POOL, OTHER_INDEX, LENDER), "lpb", "800")
     assert.fieldEquals("Lend", lendId(POOL, OTHER_INDEX, LENDER), "lpbValueInQuote", "1000")
     assert.fieldEquals("Lend", lendId(POOL, OTHER_INDEX, LENDER), "bucketIndex", "2600")
-    assert.fieldEquals("Lend", lendId(POOL, OTHER_INDEX, LENDER), "depositTime", blockTimestamp(101).toString())
+    assertDepositTime(lendId(POOL, OTHER_INDEX, LENDER), blockTimestamp(101))
 
     // one move is one action
     assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "2")
@@ -538,7 +567,7 @@ describe("ERC20Pool lender events", () => {
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "quoteValueSource", POOL.toHexString())
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "fundedValueInQuote", "0")
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "marked", "false")
-    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "depositTime", blockTimestamp(101).toString())
+    assertDepositTime(lendId(POOL, INDEX, LENDER), blockTimestamp(101))
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "updatedAtBlockNumber", "101")
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "account", LENDER.toHexString())
 
@@ -579,6 +608,8 @@ describe("ERC20Pool lender events", () => {
     mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
     // 3e-18 LP at a rate of 1.5 is worth 4.5e-18, which no token amount can be
     const state = lenderByPool(BigInt.fromI32(3), blockTimestamp(101))
+    state.bucketLp = wad(2)
+    state.bucketDeposit = wad(3).plus(BigInt.fromI32(50000000))
     state.exchangeRate = BigInt.fromString("1500000000000000000")
     mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, state)
     handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 101, 0, LENDER, INDEX, wad(1), wad(1)))
@@ -616,6 +647,7 @@ describe("ERC20Pool lender events", () => {
     state.queueStart = wad(200)
     state.queueHead = wad(500)
     state.claimableWorth = wad(310)
+    state.bucketDeposit = wad(1100).plus(BigInt.fromI32(10000000))
     state.exchangeRate = BigInt.fromString("1100000000000000000")
     mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, state)
     handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 101, 0, LENDER, INDEX, wad(1), wad(1)))
@@ -693,7 +725,7 @@ describe("ERC20Pool lender events", () => {
     // the pool says where the lender stands, but not what LP in the bucket is worth
     const index = ethereum.Value.fromUnsignedBigInt(BigInt.fromI32(INDEX))
     mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, lenderByPool(wad(800), blockTimestamp(101)))
-    createMockedFunction(POOL, "bucketExchangeRate", "bucketExchangeRate(uint256):(uint256)").withArgs([index]).reverts()
+    createMockedFunction(POOL, "bucketInfo", "bucketInfo(uint256):(uint256,uint256,uint256)").withArgs([index]).reverts()
     handleRemoveQuoteToken(createRemoveQuoteTokenEvent(POOL, 104, 0, LENDER, INDEX, wad(100), wad(100)))
     assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "1000")
 
@@ -783,7 +815,7 @@ describe("ERC20Pool LP events", () => {
     assert.fieldEquals("Lend", lendId(POOL, INDEX, OTHER_LENDER), "lpb", "1000")
     assert.fieldEquals("Lend", lendId(POOL, INDEX, OTHER_LENDER), "lpbValueInQuote", "1000")
     assert.fieldEquals("Lend", lendId(POOL, INDEX, OTHER_LENDER), "account", OTHER_LENDER.toHexString())
-    assert.fieldEquals("Lend", lendId(POOL, INDEX, OTHER_LENDER), "depositTime", blockTimestamp(101).toString())
+    assertDepositTime(lendId(POOL, INDEX, OTHER_LENDER), blockTimestamp(101))
     // nobody holds LP in the second bucket
     assert.entityCount("Lend", 1)
 
@@ -1032,7 +1064,7 @@ describe("ERC20Pool pool events", () => {
     mockTokenInfo(usd, "Six Decimal Dollar", "USD6")
     mockPoolScales(pool, 18, 6)
     mockPoolSnapshot(deployment().poolInfoUtilsMulticall, pool, new PoolSnapshot())
-    handlePoolCreated(createPoolCreatedEvent(deployment().factory, pool, COLLATERAL, usd, CREATED_AT, 1))
+    dispatchPoolCreated(createPoolCreatedEvent(deployment().factory, pool, COLLATERAL, usd, CREATED_AT, 1))
 
     // 2.5 of the quote token, then 3 of the 18-decimal collateral token
     const quoteLoan = createFlashloanEvent(pool, 101, 0, receiver, usd, BigInt.fromI32(2500000))
@@ -1069,7 +1101,7 @@ describe("ERC20Pool pool events", () => {
     mockLoanTerm(other.factory, THIRTY_DAYS)
     mockPoolScales(pool, 8, 6)
     mockPoolSnapshot(other.poolInfoUtilsMulticall, pool, new PoolSnapshot())
-    handlePoolCreated(createPoolCreatedEvent(other.factory, pool, COLLATERAL, sharedQuote, CREATED_AT + 2, 0))
+    dispatchPoolCreated(createPoolCreatedEvent(other.factory, pool, COLLATERAL, sharedQuote, CREATED_AT + 2, 0))
 
     const receiver = testAddress(0x9003)
     const first = createFlashloanEvent(firstQuotePool, 103, 0, receiver, sharedQuote, wad(1))

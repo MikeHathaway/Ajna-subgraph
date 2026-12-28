@@ -19,6 +19,7 @@ export function createPool(poolAddress: Address): Pool {
   pool.poolSize = ZERO_BD
   pool.debt = ZERO_BD
   pool.t0debt = ZERO_BD
+  pool.inflatorWad = ZERO_BI
   pool.inflator = ZERO_BD
   pool.loansCount = ZERO_BI
 
@@ -31,6 +32,8 @@ export function createPool(poolAddress: Address): Pool {
   pool.collateralBalance = ZERO_BD
   pool.escrowedQuote = ZERO_BD
   pool.availableQuote = ZERO_BD
+  pool.pledgedCollateralWad = ZERO_BI
+  pool.lenderCollateralWad = ZERO_BI
   pool.pledgedCollateral = ZERO_BD
   pool.lenderCollateral = ZERO_BD
 
@@ -60,8 +63,7 @@ export function loadPool(poolAddress: Address): Pool {
   return pool!
 }
 
-// The annual rate lenders earn on average across the pool: their share of the interest paid on
-// the part of the deposits that is lent. Both arguments and the lenders' share are WADs.
+// Nominal estimate. Individual loans stop earning for lenders at their cutoff.
 export function lendRate(borrowRate: BigInt, utilization: BigInt): BigDecimal {
   return wadToDecimal(wmul(wmul(borrowRate, LENDER_INTEREST_SHARE_BI), utilization))
 }
@@ -105,6 +107,7 @@ export function updatePool(pool: Pool, block: ethereum.Block): void {
 
   const loansInfo = detailsCall.value.getPoolLoansInfo_()
   pool.poolSize = wadToDecimal(loansInfo.poolSize)
+  pool.inflatorWad = loansInfo.pendingInflator
   pool.inflator = wadToDecimal(loansInfo.pendingInflator)
 
   const rates = detailsCall.value.getPoolRatesAndFees_()

@@ -6,7 +6,9 @@ import { Bucket, Pool, Position, PositionLend, PositionManager } from "../../gen
 
 import { ONE_WAD_BI, ZERO_BD, ZERO_BI } from "./constants"
 import { decimalToWad, wadToDecimal } from "./convert"
-import { deploymentForPositionManager } from "./deployments"
+import { PositionManagerOld } from "../../generated/PositionManager/PositionManagerOld"
+import { lpQuoteValue } from "./math"
+import { deploymentForPositionManager, MULTI_TERM, poolDeployment } from "./deployments"
 import { updateBucket } from "./pool/bucket"
 import { ensureFactory } from "./pool/pool-factory"
 
@@ -55,9 +57,12 @@ export function loadPosition(positionManager: Address, tokenId: BigInt): Positio
 // What an amount of LP in a bucket is worth in quote at the bucket's exchange rate, rounded down to
 // 1e-18. LP in a bucket that holds neither quote nor collateral is worth nothing, though the pool
 // reports an exchange rate of 1 for such a bucket.
-function lpValueInQuote(lp: BigInt, bucket: Bucket, block: ethereum.Block): BigDecimal | null {
+function lpValueInQuote(lp: BigInt, bucket: Bucket, block: ethereum.Block, multiTerm: boolean): BigDecimal | null {
   let rate: BigInt
   if (bucket.updatedAtBlockNumber.equals(block.number)) {
+    if (multiTerm) {
+      return wadToDecimal(lpQuoteValue(lp, bucket.lpbWad!, bucket.depositWad!, bucket.collateralWad!, bucket.priceWad!))
+    }
     if (bucket.deposit.equals(ZERO_BD) && bucket.collateral.equals(ZERO_BD)) return ZERO_BD
     rate = decimalToWad(bucket.exchangeRate)
   } else {
@@ -66,6 +71,11 @@ function lpValueInQuote(lp: BigInt, bucket: Bucket, block: ethereum.Block): BigD
     const balances = pool.try_bucketInfo(index)
     if (balances.reverted) return null
     if (balances.value.value1.isZero() && balances.value.value2.isZero()) return ZERO_BD
+    const b = balances.value
+    const price = bucket.priceWad
+    if (multiTerm && (price !== null || b.value1.isZero())) {
+      return wadToDecimal(lpQuoteValue(lp, b.value0, b.value2, b.value1, price !== null ? price : ZERO_BI))
+    }
     const exchangeRate = pool.try_bucketExchangeRate(index)
     if (exchangeRate.reverted) return null
     rate = exchangeRate.value
@@ -86,11 +96,17 @@ export function updatePositionLend(position: Position, pool: Pool, index: i32, b
   if (lend != null && lend.updatedAtBlockNumber.equals(block.number)) return
 
   // Zeros for a bucket the position holds nothing in, and for a token burned later in the block.
-  const info = PositionManagerContract.bind(Address.fromBytes(position.positionManager)).getPositionInfo(
-    position.tokenId,
-    BigInt.fromI32(index)
-  )
-  const lp = info.value0
+  const manager = Address.fromBytes(position.positionManager)
+  const multiTerm = poolDeployment(pool).version == MULTI_TERM
+  let lp: BigInt
+  let depositTime: BigInt | null = null
+  if (multiTerm) {
+    lp = PositionManagerContract.bind(manager).getPositionInfo(position.tokenId, BigInt.fromI32(index))
+  } else {
+    const info = PositionManagerOld.bind(manager).getPositionInfo(position.tokenId, BigInt.fromI32(index))
+    lp = info.value0
+    depositTime = info.value1
+  }
   if (lp.equals(ZERO_BI)) {
     if (lend != null) store.remove("PositionLend", lendId.toHexString())
     return
@@ -108,12 +124,12 @@ export function updatePositionLend(position: Position, pool: Pool, index: i32, b
   }
   lend.epoch = bucket.epoch
   lend.lpb = wadToDecimal(lp)
-  const value = lpValueInQuote(lp, bucket, block)
+  const value = lpValueInQuote(lp, bucket, block, multiTerm)
   if (value !== null) {
     lend.lpbValueInQuote = value
     lend.quoteValueUpdatedAtBlockNumber = block.number
   }
-  lend.depositTime = info.value1
+  lend.depositTime = depositTime
   lend.updatedAtBlockNumber = block.number
   lend.updatedAtTimestamp = block.timestamp
   lend.save()

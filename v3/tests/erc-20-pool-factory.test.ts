@@ -1,8 +1,9 @@
 import { afterEach, assert, clearStore, describe, test } from "matchstick-as/assembly/index"
 import { BigInt } from "@graphprotocol/graph-ts"
 
-import { handlePoolCreated } from "../src/mappings/erc-20-pool-factory"
-import { allDeployments } from "../src/utils/deployments"
+import { PoolFactory } from "../generated/schema"
+import { dispatchPoolCreated as handlePoolCreated } from "./utils/erc-20-pool-factory-utils"
+import { MULTI_TERM, NOVEMBER, allDeployments } from "../src/utils/deployments"
 import { MAX_TOKEN_TEXT_LENGTH, clipTokenText, decimalsOfScale } from "../src/utils/token-erc20"
 import { THIRTY_DAYS, blockTimestamp, eventEntityId, testAddress } from "./utils/common"
 import { createPool, createPoolCreatedEvent } from "./utils/erc-20-pool-factory-utils"
@@ -54,7 +55,11 @@ describe("handlePoolCreated", () => {
     handlePoolCreated(event)
 
     const factoryId = deployment.factory.toHexString()
-    assert.fieldEquals("PoolFactory", factoryId, "loanTerm", "2592000")
+    if (deployment.version == MULTI_TERM) {
+      assert.assertTrue(PoolFactory.load(deployment.factory)!.loanTerm === null)
+    } else {
+      assert.fieldEquals("PoolFactory", factoryId, "loanTerm", "2592000")
+    }
     assert.fieldEquals("PoolFactory", factoryId, "poolCount", "1")
 
     const collateralId = COLLATERAL.toHexString()
@@ -89,7 +94,7 @@ describe("handlePoolCreated", () => {
     assert.fieldEquals("PoolCreated", poolCreatedId, "quoteToken", QUOTE.toHexString())
     assert.fieldEquals("PoolCreated", poolCreatedId, "blockNumber", "100")
 
-    assert.dataSourceExists(deployment.isLegacy ? "ERC20PoolLegacy" : "ERC20Pool", poolId)
+    assert.dataSourceExists(deployment.version == NOVEMBER ? "ERC20PoolLegacy" : deployment.version == MULTI_TERM ? "ERC20Pool" : "ERC20PoolDecember", poolId)
   })
 
   test("gives each configured factory its own loan term and reads its pools through its own readers", () => {
@@ -107,20 +112,43 @@ describe("handlePoolCreated", () => {
       mockPoolScales(pool, 18, 18)
       mockPoolSnapshot(deployment.poolInfoUtilsMulticall, pool, snapshot)
 
-      handlePoolCreated(createPoolCreatedEvent(deployment.factory, pool, COLLATERAL, QUOTE, CREATED_AT, i))
+      handlePoolCreated(createPoolCreatedEvent(deployment.factory, pool, COLLATERAL, QUOTE, CREATED_AT, i, THIRTY_DAYS.times(BigInt.fromI32(i + 1))))
 
       const loanTerm = (2592000 * (i + 1)).toString()
-      assert.fieldEquals("PoolFactory", deployment.factory.toHexString(), "loanTerm", loanTerm)
+      assert.fieldEquals("PoolFactory", deployment.factory.toHexString(), "poolVersion", deployment.version)
+      if (deployment.version != MULTI_TERM) assert.fieldEquals("PoolFactory", deployment.factory.toHexString(), "loanTerm", loanTerm)
       assert.fieldEquals("PoolFactory", deployment.factory.toHexString(), "poolCount", "1")
       assert.fieldEquals("Pool", pool.toHexString(), "factory", deployment.factory.toHexString())
       assert.fieldEquals("Pool", pool.toHexString(), "loanTerm", loanTerm)
       assert.fieldEquals("Pool", pool.toHexString(), "poolSize", (i + 1).toString())
-      assert.dataSourceExists(deployment.isLegacy ? "ERC20PoolLegacy" : "ERC20Pool", pool.toHexString())
+      assert.dataSourceExists(deployment.version == NOVEMBER ? "ERC20PoolLegacy" : deployment.version == MULTI_TERM ? "ERC20Pool" : "ERC20PoolDecember", pool.toHexString())
     }
 
     assert.entityCount("PoolFactory", deployments.length)
     assert.entityCount("Pool", deployments.length)
     assert.fieldEquals("Token", QUOTE.toHexString(), "poolCount", deployments.length.toString())
+  })
+
+  test("indexes two terms for the same pair and factory without a factory term getter", () => {
+    const deployments = allDeployments()
+    for (let i = 0; i < deployments.length; i++) {
+      const deployment = deployments[i]
+      if (deployment.version != MULTI_TERM) continue
+      mockTokenInfo(COLLATERAL, "Collateral", "COLL")
+      mockTokenInfo(QUOTE, "Quote", "QUOTE")
+      for (let j = 0; j < 2; j++) {
+        const addr = testAddress(0x4000 + i * 2 + j)
+        const term = BigInt.fromI32((j == 0 ? 7 : 30) * 86400)
+        mockPoolScales(addr, 18, 6)
+        mockPoolSnapshot(deployment.poolInfoUtilsMulticall, addr, newPoolSnapshot())
+        const event = createPoolCreatedEvent(deployment.factory, addr, COLLATERAL, QUOTE, CREATED_AT, i * 2 + j, term)
+        handlePoolCreated(event)
+        assert.fieldEquals("PoolCreated", eventEntityId(event), "loanTerm", term.toString())
+        assert.fieldEquals("Pool", addr.toHexString(), "loanTerm", term.toString())
+      }
+      assert.fieldEquals("PoolFactory", deployment.factory.toHexString(), "poolCount", "2")
+      assert.assertTrue(PoolFactory.load(deployment.factory)!.loanTerm === null)
+    }
   })
 
   test("counts a second pool against the factory and the token the two pools share", () => {
@@ -199,7 +227,7 @@ describe("handlePoolCreated", () => {
     assert.fieldEquals("Pool", pool.toHexString(), "borrowRate", "0")
     // zero marks a pool that has never been read
     assert.fieldEquals("Pool", pool.toHexString(), "updatedAtBlockNumber", "0")
-    assert.dataSourceExists(deployment.isLegacy ? "ERC20PoolLegacy" : "ERC20Pool", pool.toHexString())
+    assert.dataSourceExists(deployment.version == NOVEMBER ? "ERC20PoolLegacy" : deployment.version == MULTI_TERM ? "ERC20Pool" : "ERC20PoolDecember", pool.toHexString())
   })
 
   // Anyone can deploy a pool for any token. What such a token answers must never stop the handler:
@@ -224,7 +252,7 @@ describe("handlePoolCreated", () => {
     assert.fieldEquals("Token", liar.toHexString(), "decimals", "0")
     assert.fieldEquals("Token", sixDecimals.toHexString(), "decimals", "6")
     assert.fieldEquals("Pool", pool.toHexString(), "collateralToken", liar.toHexString())
-    assert.dataSourceExists(deployment.isLegacy ? "ERC20PoolLegacy" : "ERC20Pool", pool.toHexString())
+    assert.dataSourceExists(deployment.version == NOVEMBER ? "ERC20PoolLegacy" : deployment.version == MULTI_TERM ? "ERC20Pool" : "ERC20PoolDecember", pool.toHexString())
   })
 
   test("reads every scale the factory can give a pool as its decimals", () => {

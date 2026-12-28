@@ -17,7 +17,7 @@
     },
     {
       "description": "December 2026 30-day loan term",
-      "poolVersion": "current",
+      "poolVersion": "e7661ccc",
       "factory": {
         "address": "0xb266a5a373943862472b85ed3fcd6cbf7e88f6cb",
         "startBlock": 12290072
@@ -28,6 +28,20 @@
       },
       "poolInfoUtils": "0xd7666de760943168f2f7e48b4229125892e5ed18",
       "poolInfoUtilsMulticall": "0xed566f9f361989bdfd57dcca4be908afde3ecf40"
+    },
+    {
+      "description": "December 28 2026 multi-term factory",
+      "poolVersion": "c31e2286",
+      "factory": {
+        "address": "0x507d2e71dee98b252be3e66baa08837d4e8f7e36",
+        "startBlock": 12431723
+      },
+      "positionManager": {
+        "address": "0xacfd45ab0579364e8e2bdc83226eaa84d1edb61e",
+        "startBlock": 12431726
+      },
+      "poolInfoUtils": "0x563ad9e0f78baa5846924516b6e461615962a847",
+      "poolInfoUtilsMulticall": "0x9a7b28be50b55c82daeb66567496444cbed01324"
     }
   ]
 }

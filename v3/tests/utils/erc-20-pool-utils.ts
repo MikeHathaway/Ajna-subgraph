@@ -5,9 +5,10 @@ import {
   AddCollateral,
   AddQuoteToken,
   ApproveLPTransferors,
-  BucketBankruptcy,
   DecreaseLPAllowance,
   DrawDebt,
+  ExitEscrowToSurplus,
+  ExitForfeited,
   ExitQueueFunded,
   ExitRemainderToSurplus,
   Flashloan,
@@ -33,6 +34,10 @@ import {
   TransferLP,
   UpdateInterestRate
 } from "../../generated/templates/ERC20Pool/ERC20Pool"
+import {
+  BucketBankruptcy,
+  ExitRemainderToSurplus as LegacyExitRemainderToSurplus
+} from "../../generated/templates/ERC20PoolDecember/ERC20Pool"
 import { MarkQuoteForWithdrawal } from "../../generated/templates/ERC20PoolLegacy/ERC20Pool"
 import { placeEvent } from "./common"
 
@@ -529,16 +534,64 @@ export function createBucketBankruptcyEvent(
   return event
 }
 
-export function createExitRemainderToSurplusEvent(
+export function createLegacyExitRemainderToSurplusEvent(
   pool: Address,
   blockNumber: i32,
   logIndex: i32,
   index: i32,
   quote: BigInt
+): LegacyExitRemainderToSurplus {
+  const event = changetype<LegacyExitRemainderToSurplus>(newMockEvent())
+  placeEvent(event, pool, blockNumber, logIndex)
+  event.parameters = [indexParam("index", index), uintParam("quote", quote)]
+  return event
+}
+
+export function createExitRemainderToSurplusEvent(
+  pool: Address,
+  blockNumber: i32,
+  logIndex: i32,
+  index: i32,
+  quote: BigInt,
+  collateral: BigInt
 ): ExitRemainderToSurplus {
   const event = changetype<ExitRemainderToSurplus>(newMockEvent())
   placeEvent(event, pool, blockNumber, logIndex)
-  event.parameters = [indexParam("index", index), uintParam("quote", quote)]
+  event.parameters = [indexParam("index", index), uintParam("quote", quote), uintParam("collateral", collateral)]
+  return event
+}
+
+export function createExitEscrowToSurplusEvent(
+  pool: Address,
+  blockNumber: i32,
+  logIndex: i32,
+  index: i32,
+  quote: BigInt,
+  collateral: BigInt
+): ExitEscrowToSurplus {
+  const event = changetype<ExitEscrowToSurplus>(newMockEvent())
+  placeEvent(event, pool, blockNumber, logIndex)
+  event.parameters = [indexParam("index", index), uintParam("quote", quote), uintParam("collateral", collateral)]
+  return event
+}
+
+export function createExitForfeitedEvent(
+  pool: Address,
+  blockNumber: i32,
+  logIndex: i32,
+  lender: Address,
+  index: i32,
+  lp: BigInt,
+  worth: BigInt
+): ExitForfeited {
+  const event = changetype<ExitForfeited>(newMockEvent())
+  placeEvent(event, pool, blockNumber, logIndex)
+  event.parameters = [
+    addressParam("lender", lender),
+    indexParam("index", index),
+    uintParam("lp", lp),
+    uintParam("worth", worth)
+  ]
   return event
 }
 

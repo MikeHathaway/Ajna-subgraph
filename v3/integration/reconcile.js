@@ -2,7 +2,7 @@
 // Compares a subgraph that a graph-node has synced with the chain it indexed.
 //
 //   node integration/reconcile.js <subgraph query URL>                  the local chain
-//   node integration/reconcile.js <subgraph query URL> <config file>    a real network
+//   node integration/reconcile.js <subgraph query URL> <config file> [--block NUMBER [--block-hash HASH]]
 //
 // The URL is, for example, http://localhost:8000/subgraphs/name/ajna-v3. For the local chain it
 // needs the node that scripts/local-chain.sh start left running, and integration/.out/scenario.json.
@@ -10,7 +10,7 @@
 // and RPC_URL, an endpoint that serves state back to the factories' start blocks.
 //
 // It makes two kinds of check against the entities the graph-node serves, at the scenario's last
-// block or, for a real network, at the last block the subgraph has indexed:
+// block or, for a real network, at the requested block (default: the last indexed block):
 //
 //   - those of integration/expected.js, which the recorded Matchstick test makes too: which
 //     entities exist, how many events were recorded, and every field that must equal the
@@ -34,16 +34,13 @@ const path = require("path")
 
 const { Interface } = require("@ethersproject/abi")
 
-const { Chain, interfaceOf } = require("./chain")
-const { decodedEvents, networkScenario } = require("./events")
+const { Chain } = require("./chain")
+const { decodedEvents, networkScenario, sourcesFor } = require("./events")
 const { decimal, expectations } = require("./expected")
 const { grantEvents, grantExpectations } = require("./grants")
 
 const OUT = path.join(__dirname, ".out")
 
-const POOL = interfaceOf("ERC20Pool")
-const INFO = interfaceOf("PoolInfoUtils")
-const MANAGER = interfaceOf("PositionManager")
 const BALANCE = new Interface(["function balanceOf(address) view returns (uint256)"])
 const WAD = 10n ** 18n
 const LENDER_SHARE = (96n * WAD) / 100n
@@ -111,12 +108,67 @@ async function poolRates(chain, pool, snapshotBlock, lastUpdate) {
   return { borrowRate, rateAtTarget, utilization, lendRate: wmul(wmul(borrowRate, LENDER_SHARE), utilization), rateBlock }
 }
 
-async function main() {
-  const url = process.argv[2]
-  const configFile = process.argv[3]
-  if (!url) throw new Error("usage: reconcile.js <subgraph query URL> [config file]")
+// A historical _meta queried by number can legitimately omit its hash. In that
+// case still verify the RPC checkpoint and report which hash was unavailable.
+async function checkpoint(chain, tip, args, metaAt) {
+  let head = tip.block.number
+  let expected
+  if (args.length) {
+    if (![2, 4].includes(args.length) || args[0] !== "--block" || !/^\d+$/.test(args[1]) || !Number.isSafeInteger(Number(args[1]))) {
+      throw new Error("expected --block NUMBER [--block-hash HASH]")
+    }
+    head = Number(args[1])
+    if (args.length === 4) {
+      if (args[2] !== "--block-hash" || !/^0x[0-9a-f]{64}$/i.test(args[3])) throw new Error("invalid --block-hash")
+      expected = args[3].toLowerCase()
+    }
+  }
+  if (head > tip.block.number) throw new Error(`the subgraph is at block ${tip.block.number}; requested ${head}`)
+  const indexed = head === tip.block.number ? tip : await metaAt(head)
+  if (indexed?.block?.number !== head) throw new Error(`subgraph block ${head} unavailable`)
+  if (indexed.hasIndexingErrors) throw new Error(`the subgraph has indexing errors at block ${head}`)
+  const block = await chain.rpc("eth_getBlockByNumber", ["0x" + head.toString(16), false])
+  if (!block || Number(block.number) !== head || !/^0x[0-9a-f]{64}$/i.test(block.hash)) {
+    throw new Error(`RPC block ${head} unavailable`)
+  }
+  const hash = block.hash.toLowerCase()
+  if (expected && expected !== hash) throw new Error(`RPC block ${head} hash ${hash}, expected ${expected}`)
+  if (indexed.block.hash && indexed.block.hash.toLowerCase() !== hash) {
+    throw new Error(`subgraph block ${head} hash ${indexed.block.hash}, RPC hash ${hash}`)
+  }
+  return { head, hash, indexedHash: indexed.block.hash || null }
+}
 
-  const meta = (await graphql(url, `{ _meta { block { number } hasIndexingErrors } }`))._meta
+// Match the pool's integer division once, before converting any field to BigDecimal.
+function lpQuoteValue(lp, supply, deposit, collateral, price) {
+  if (deposit === 0n && collateral === 0n) return 0n
+  const value = deposit * WAD + collateral * price
+  const offset = value < supply * WAD ? 0n : 100_000_000n
+  return (value + offset * WAD) * lp / ((supply + offset) * WAD)
+}
+
+// Guarded reads may revert or encounter an address with no code. Never turn an
+// archive RPC failure into an apparently valid empty snapshot.
+async function guarded(read) {
+  try {
+    return await read()
+  } catch (error) {
+    if (error.code !== "CALL_EXCEPTION" && !/revert|out of gas|invalid opcode/i.test(error.message)) throw error
+    return null
+  }
+}
+
+async function main() {
+  const [url, configFile, ...args] = process.argv.slice(2)
+  if (!url || configFile?.startsWith("--")) {
+    throw new Error("usage: reconcile.js <subgraph query URL> [config file [--block NUMBER [--block-hash HASH]]]")
+  }
+
+  const metaAt = async (head) => {
+    const at = head === undefined ? "" : `(block: { number: ${head} })`
+    return (await graphql(url, `{ _meta${at} { block { number hash } hasIndexingErrors } }`))._meta
+  }
+  const meta = await metaAt()
   if (meta.hasIndexingErrors) throw new Error("the subgraph has indexing errors")
 
   let scenario
@@ -124,12 +176,14 @@ async function main() {
   let grants
   if (configFile) {
     // a real network: its deployments from the config, its pools from the factories, and
-    // everything compared at the last block the subgraph has indexed
+    // everything compared at one block common to both sources
     if (!process.env.RPC_URL) throw new Error("set RPC_URL to an endpoint of the network the subgraph indexes")
     chain = new Chain(process.env.RPC_URL)
     const config = JSON.parse(fs.readFileSync(configFile, "utf8"))
     grants = config.grants
-    scenario = await networkScenario(chain, config, meta.block.number)
+    const { head, hash, indexedHash } = await checkpoint(chain, meta, args, metaAt)
+    console.log(`Reconciling block ${head} (RPC hash ${hash}, index hash ${indexedHash || "unavailable"})`)
+    scenario = await networkScenario(chain, config, head)
   } else {
     scenario = JSON.parse(fs.readFileSync(path.join(OUT, "scenario.json"), "utf8"))
     chain = new Chain(process.env.RPC_URL || scenario.rpcUrl)
@@ -247,16 +301,27 @@ async function main() {
   let byPool = 0
   const same = (what, actual, expected) => {
     refreshed += 1
-    if (normalized(actual) !== String(expected)) failures.push(`${what}: ${normalized(actual)}, expected ${expected}`)
+    if (normalized(actual) !== normalized(expected)) failures.push(`${what}: ${normalized(actual)}, expected ${expected}`)
   }
   const deploymentOf = {}
-  const infoOf = (pool) => ({ address: deploymentOf[pool].poolInfoUtils, iface: INFO })
-  const poolAt = (pool) => ({ address: pool, iface: POOL })
+  const latest = (pool) => deploymentOf[pool].poolVersion === "c31e2286"
+  const infoOf = (pool) => ({ address: deploymentOf[pool].poolInfoUtils, iface: sourcesFor(deploymentOf[pool]).info.iface })
+  const poolAt = (pool) => ({ address: pool, iface: sourcesFor(deploymentOf[pool]).pool.iface })
+
+  async function pendingInflator(pool, block) {
+    const snapshot = await graphql(url, `{ pool(id: "${pool}", block: { number: ${block} }) { updatedAtBlockNumber } }`)
+    if (Number(snapshot.pool.updatedAtBlockNumber) !== block) return null
+    return (await chain.call(infoOf(pool), "poolLoansInfo", [pool], block))[1]
+  }
+
+  async function loanInflator(pool, block) {
+    return (await pendingInflator(pool, block)) ?? (await chain.call(poolAt(pool), "inflatorInfo", [], block))[0]
+  }
 
   const pools = await all(
     "Pool",
     `id updatedAtBlockNumber factory { id } quoteToken { id } collateralToken { id }
-     poolSize debt inflator borrowRate rateAtTarget utilization lendRate quoteTokenBalance collateralBalance
+     poolSize debt inflator inflatorWad borrowRate rateAtTarget utilization lendRate quoteTokenBalance collateralBalance
      escrowedQuote availableQuote quoteSurplus quoteSurplusClaimable quoteSurplusLotRemaining
      collateralSurplus collateralSurplusClaimable collateralSurplusLotRemaining`,
     at
@@ -287,6 +352,7 @@ async function main() {
 
     same(what("poolSize"), pool.poolSize, decimal(poolSize))
     same(what("inflator"), pool.inflator, decimal(inflator))
+    same(what("inflatorWad"), pool.inflatorWad, inflator)
     same(what("debt"), pool.debt, decimal(debt))
     same(what("rateAtTarget"), pool.rateAtTarget, decimal(rates.rateAtTarget))
     same(what("utilization"), pool.utilization, decimal(rates.utilization))
@@ -302,7 +368,9 @@ async function main() {
     same(what("collateralSurplusLotRemaining"), pool.collateralSurplusLotRemaining, decimal(collateralSurplus[2]))
   }
 
-  for (const bucket of await all("Bucket", `id pool { id } bucketIndex updatedAtBlockNumber balancesAtBlockNumber bucketPrice deposit collateral lpb exchangeRate`, at)) {
+  for (const bucket of await all("Bucket", `id pool { id } bucketIndex updatedAtBlockNumber balancesAtBlockNumber
+      bucketPrice deposit collateral lpb exchangeRate priceWad depositWad collateralWad lpbWad
+      projectedAtBlockNumber projectedDeposit projectedLent`, at)) {
     const priceBlock = Number(bucket.updatedAtBlockNumber)
     const balancesBlock = Number(bucket.balancesAtBlockNumber)
     const what = (name, block) => `Bucket ${bucket.bucketIndex} of ${bucket.pool.id} ${name} at block ${block}`
@@ -310,10 +378,32 @@ async function main() {
     if (priceBlock > 0) {
       const [price] = await chain.call(infoOf(bucket.pool.id), "bucketInfo", [bucket.pool.id, bucket.bucketIndex], priceBlock)
       same(what("bucketPrice", priceBlock), bucket.bucketPrice, decimal(price))
+      same(what("priceWad", priceBlock), bucket.priceWad, price)
+      const [lp, collateral, deposit] = await chain.call(pool, "bucketInfo", [bucket.bucketIndex], priceBlock)
+      same(what("depositWad", priceBlock), bucket.depositWad, deposit)
+      same(what("collateralWad", priceBlock), bucket.collateralWad, collateral)
+      same(what("lpbWad", priceBlock), bucket.lpbWad, lp)
     } else {
       // The only events for a bucket may predate its reader.
       same(what("bucketPrice", priceBlock), bucket.bucketPrice, "0")
     }
+    // Transfers can refresh a bucket without refreshing the pool's inflator.
+    // Reconstruct the last projection separately from the stored balances.
+    const project = async (block) => {
+      const inflator = await pendingInflator(pool.address, block)
+      if (inflator === null) return null
+      return guarded(() => chain.call(pool, "bucketDepositAt", [bucket.bucketIndex, inflator], block))
+    }
+    const projectedAt = Number(bucket.projectedAtBlockNumber)
+    let projection = latest(pool.address) && priceBlock > 0 ? await project(priceBlock) : null
+    if (projection) {
+      same(what("projectedAtBlockNumber", priceBlock), bucket.projectedAtBlockNumber, priceBlock)
+    } else if (latest(pool.address) && projectedAt > 0 && projectedAt < priceBlock) {
+      projection = await project(projectedAt)
+    }
+    if (!projection) same(what("projectedAtBlockNumber", priceBlock), bucket.projectedAtBlockNumber, null)
+    same(what("projectedDeposit", projectedAt), bucket.projectedDeposit, projection ? decimal(projection[2]) : null)
+    same(what("projectedLent", projectedAt), bucket.projectedLent, projection ? decimal(projection[3]) : null)
     if (balancesBlock === 0) {
       unread += 1
       continue
@@ -333,7 +423,7 @@ async function main() {
   )).map((row) => row.id))
   for (const lend of await all(
     "Lend",
-    `id pool { id } bucketIndex lender updatedAtBlockNumber lpb lpbValueInQuote quoteValueSource depositTime marked liveLpb fundedValueInQuote`,
+    `id pool { id } bucket { id } bucketIndex lender updatedAtBlockNumber lpb lpbValueInQuote quoteValueSource depositTime marked liveLpb fundedValueInQuote`,
     at
   )) {
     const block = Number(lend.updatedAtBlockNumber)
@@ -346,26 +436,17 @@ async function main() {
     same(what("lpb"), lend.lpb, decimal(poolLp))
 
     let marked, liveLp, liveWorth, fundedWorth
-    let byReader = null
     const reader = infoOf(lend.pool.id)
-    try {
-      byReader = await chain.call(reader, "lenderPosition", position, block)
-    } catch (error) {
-      if (error.code !== "CALL_EXCEPTION" && !/revert|out of gas|invalid opcode/i.test(error.message)) throw error
-    }
+    const byReader = await guarded(() => chain.call(reader, "lenderPosition", position, block))
     same(what("quoteValueSource"), lend.quoteValueSource, byReader === null ? pool.address : reader.address)
     if (byReader === null) {
-      // The reader could not be read in that block, so the mapping took the pool's own record:
-      // the LP the queue has funded from the lender's place on it, and the rest at the exchange
-      // rate the pool reports for the bucket, which is worth nothing if the bucket holds nothing.
+      // Value only the unfunded LP against the stored bucket balances.
       byPool += 1
       let queueStart, queueHead
       ;[marked, queueStart, fundedWorth, queueHead] = await chain.call(pool, "lenderExit", [lend.bucketIndex, lend.lender], block)
       const funded = marked && queueHead > queueStart ? queueHead - queueStart : 0n
       liveLp = funded < poolLp ? poolLp - funded : 0n
-      const [, collateral, deposit] = await chain.call(pool, "bucketInfo", [lend.bucketIndex], block)
-      const [rate] = await chain.call(pool, "bucketExchangeRate", [lend.bucketIndex], block)
-      liveWorth = deposit === 0n && collateral === 0n ? 0n : (liveLp * rate) / WAD
+      liveWorth = await positionWorth(lend, liveLp, block)
     } else {
       let lp
       ;[lp, marked, liveLp, liveWorth, fundedWorth] = byReader
@@ -375,16 +456,17 @@ async function main() {
     same(what("liveLpb"), lend.liveLpb, decimal(liveLp))
     same(what("lpbValueInQuote"), lend.lpbValueInQuote, decimal(liveWorth + fundedWorth))
     same(what("fundedValueInQuote"), lend.fundedValueInQuote, decimal(fundedWorth))
-    same(what("depositTime"), lend.depositTime, depositTime)
+    same(what("depositTime"), lend.depositTime, depositTime ?? null)
   }
 
-  for (const loan of await all("Loan", `id pool { id } loanId status updatedAtBlockNumber t0debt collateralPledged t0Tp thresholdPrice`, at)) {
+  for (const loan of await all("Loan", `id pool { id } loanId status updatedAtBlockNumber t0debt collateralPledged t0Tp thresholdPrice
+      stopInflator skipped lenderClaim claimInflator claimAtBlockNumber`, at)) {
     const block = Number(loan.updatedAtBlockNumber)
     if (block === 0) {
       unread += 1
       continue
     }
-    const what = (name) => `Loan ${loan.loanId} of ${loan.pool.id} ${name} at block ${block}`
+    const what = (name, atBlock = block) => `Loan ${loan.loanId} of ${loan.pool.id} ${name} at block ${atBlock}`
     const [, t0Debt, collateral, t0Tp] = await chain.call(poolAt(loan.pool.id), "loanDetails", [loan.loanId], block)
     same(what("t0debt"), loan.t0debt, decimal(t0Debt))
     same(what("collateralPledged"), loan.collateralPledged, decimal(collateral))
@@ -392,15 +474,30 @@ async function main() {
     // t0Tp at the pool's inflator: a product of two 18-decimal numbers, of which a BigDecimal keeps 34 digits
     // The loan uses the cached projection if the pool refreshed in this block,
     // and the pool's persisted inflator when the external readers were unavailable.
-    let inflator = 0n
-    if (t0Tp !== 0n) {
-      const snapshot = await graphql(url, `{ pool(id: "${loan.pool.id}", block: { number: ${block} }) { updatedAtBlockNumber } }`)
-      if (Number(snapshot.pool.updatedAtBlockNumber) === block) {
-        ;[, inflator] = await chain.call(infoOf(loan.pool.id), "poolLoansInfo", [loan.pool.id], block)
-      } else {
-        ;[inflator] = await chain.call(poolAt(loan.pool.id), "inflatorInfo", [], block)
+    const inflator = t0Debt === 0n ? 0n : await loanInflator(loan.pool.id, block)
+    const pool = poolAt(loan.pool.id)
+    let claimAt = null, claim = null
+    if (latest(pool.address)) {
+      const readClaim = async (atBlock, factor) => {
+        if (factor === null) return ["0", "0", "0", null]
+        const [stop, skipped] = await chain.call(pool, "loanStop", [loan.loanId], atBlock)
+        const [worth] = await chain.call(pool, "loanClaim", [loan.loanId, factor], atBlock)
+        return [decimal(stop), decimal(skipped), decimal(worth), decimal(factor)]
+      }
+      claim = await guarded(() => readClaim(block, t0Debt === 0n ? null : inflator))
+      if (claim) {
+        claimAt = block
+      } else if (loan.claimAtBlockNumber !== null && Number(loan.claimAtBlockNumber) < block) {
+        // The two guarded reads are saved together. A failed refresh must leave
+        // both at their previous block, including that block's exact inflator.
+        claimAt = Number(loan.claimAtBlockNumber)
+        const [, debt] = await chain.call(pool, "loanDetails", [loan.loanId], claimAt)
+        claim = await readClaim(claimAt, debt === 0n ? null : await loanInflator(pool.address, claimAt))
       }
     }
+    same(what("claimAtBlockNumber"), loan.claimAtBlockNumber, claimAt)
+    const claimFields = ["stopInflator", "skipped", "lenderClaim", "claimInflator"]
+    claimFields.forEach((key, i) => same(what(key, claimAt ?? block), loan[key], claim ? claim[i] : null))
     const product = t0Tp * inflator * 10n ** 4n
     const difference = scaled(loan.thresholdPrice) - product
     refreshed += 1
@@ -411,18 +508,25 @@ async function main() {
     }
   }
 
-  // The pool exposes the same balances and rate as its bucket reader. A revert
-  // can leave an NFT's valuation older than the LP/deposit-time snapshot.
-  async function positionWorth(pool, index, lp, block) {
-    try {
-      const [, collateral, deposit] = await chain.call(pool, "bucketInfo", [index], block)
-      if (deposit === 0n && collateral === 0n) return 0n
-      const [rate] = await chain.call(pool, "bucketExchangeRate", [index], block)
-      return lp * rate / WAD
-    } catch (error) {
-      if (!/revert|out of gas|invalid opcode/i.test(error.message)) throw error
-      return null
+  // A bucket price is fixed by its index. Use the last price the mapping could
+  // have observed by the valuation block, even when that block's reader reverted.
+  async function positionWorth(lend, lp, block) {
+    if (lp === 0n) return 0n
+    const pool = poolAt(lend.pool.id)
+    const index = lend.bucketIndex
+    const [supply, collateral, deposit] = await chain.call(pool, "bucketInfo", [index], block)
+    if (deposit === 0n && collateral === 0n) return 0n
+    if (latest(pool.address)) {
+      if (collateral === 0n) return lpQuoteValue(lp, supply, deposit, collateral, 0n)
+      const snapshot = await graphql(url, `{ bucket(id: "${lend.bucket.id}", block: { number: ${block} }) { updatedAtBlockNumber } }`)
+      const priceBlock = Number(snapshot.bucket.updatedAtBlockNumber)
+      if (priceBlock > 0) {
+        const [price] = await chain.call(infoOf(pool.address), "bucketInfo", [pool.address, index], priceBlock)
+        return lpQuoteValue(lp, supply, deposit, collateral, price)
+      }
     }
+    const [rate] = await chain.call(pool, "bucketExchangeRate", [index], block)
+    return lp * rate / WAD
   }
 
   const currentNftLends = new Set((await all(
@@ -430,20 +534,19 @@ async function main() {
   )).map((row) => row.id))
   for (const lend of await all(
     "PositionLend",
-    `id pool { id } bucketIndex updatedAtBlockNumber quoteValueUpdatedAtBlockNumber lpb lpbValueInQuote depositTime position { tokenId positionManager { id } }`,
+    `id pool { id } bucket { id } bucketIndex updatedAtBlockNumber quoteValueUpdatedAtBlockNumber lpb lpbValueInQuote depositTime position { tokenId positionManager { id } }`,
     at
   )) {
     const block = Number(lend.updatedAtBlockNumber)
-    const manager = { address: lend.position.positionManager.id, iface: MANAGER }
+    const manager = { address: lend.position.positionManager.id, iface: sourcesFor(deploymentOf[lend.pool.id]).manager.iface }
     const what = (name) => `PositionLend of token ${lend.position.tokenId} in bucket ${lend.bucketIndex} ${name} at block ${block}`
     const [headLp] = await chain.call(manager, "getPositionInfo", [lend.position.tokenId, lend.bucketIndex], head)
     same(`current NFT lender query at block ${head} for ${lend.id}`, currentNftLends.has(lend.id), headLp > 0n)
     const [lp, depositTime] = await chain.call(manager, "getPositionInfo", [lend.position.tokenId, lend.bucketIndex], block)
     same(what("lpb"), lend.lpb, decimal(lp))
-    same(what("depositTime"), lend.depositTime, depositTime)
-    const pool = poolAt(lend.pool.id)
+    same(what("depositTime"), lend.depositTime, depositTime ?? null)
     const valuedAt = Number(lend.quoteValueUpdatedAtBlockNumber)
-    let worth = await positionWorth(pool, lend.bucketIndex, lp, block)
+    let worth = await guarded(() => positionWorth(lend, lp, block))
     if (worth !== null) {
       same(what("quoteValueUpdatedAtBlockNumber"), valuedAt, block)
     } else if (valuedAt === 0) {
@@ -452,7 +555,7 @@ async function main() {
       failures.push(`${what("quoteValueUpdatedAtBlockNumber")}: unavailable valuation at block ${valuedAt}`)
     } else {
       const [valuedLp] = await chain.call(manager, "getPositionInfo", [lend.position.tokenId, lend.bucketIndex], valuedAt)
-      worth = await positionWorth(pool, lend.bucketIndex, valuedLp, valuedAt)
+      worth = await guarded(() => positionWorth(lend, valuedLp, valuedAt))
       if (worth === null) failures.push(`${what("lpbValueInQuote")}: unavailable at valuation block ${valuedAt}`)
     }
     if (worth !== null) same(what("lpbValueInQuote"), lend.lpbValueInQuote, decimal(worth))
@@ -506,4 +609,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { latestRateUpdates, poolRates }
+module.exports = { checkpoint, latestRateUpdates, lpQuoteValue, poolRates }

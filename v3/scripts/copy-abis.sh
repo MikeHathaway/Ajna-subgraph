@@ -58,6 +58,7 @@ check() {
 
 if [ "$CHECKOUT" = "--check" ]; then
   check "$LOCK" "${CONTRACTS[@]}"
+  check abis/e7661ccc/ajna-v3.lock.json "${CONTRACTS[@]}"
   check abis/da4d2560/ajna-v3.lock.json ERC20Pool
   check "$GRANTS_LOCK" AjnaToken BurnWrappedAjna GrantFund
   exit 0
@@ -107,5 +108,6 @@ done
 mv "${staging}/lock.json" "$LOCK"
 
 check "$LOCK" "${CONTRACTS[@]}"
+check abis/e7661ccc/ajna-v3.lock.json "${CONTRACTS[@]}"
 check abis/da4d2560/ajna-v3.lock.json ERC20Pool
 check "$GRANTS_LOCK" AjnaToken BurnWrappedAjna GrantFund

@@ -28,8 +28,8 @@ export const POOL_INFO_UTILS_MULTICALL: string[] = [
 {{/deployments}}
 ]
 
-export const LEGACY_POOLS: boolean[] = [
+export const POOL_VERSIONS: string[] = [
 {{#deployments}}
-  {{isLegacy}},
+  "{{poolVersion}}",
 {{/deployments}}
 ]

@@ -5,6 +5,15 @@ import { Address, BigInt, Bytes, ValueKind, ethereum, store } from "@graphprotoc
 // reads mocked with what the chain returned, and events placed where the chain emitted them.
 // The names are short because generated tests use them thousands of times.
 
+// AssemblyScript setters can either omit a nullable field or put a NULL
+// Value in the entity. Check the row exists before accepting either form.
+export function assertNullField(entity: string, id: string, field: string): void {
+  const row = store.get(entity, id)
+  assert.assertNotNull(row, entity + " " + id + " missing")
+  const value = row!.get(field)
+  assert.assertTrue(value === null || value.kind == ValueKind.NULL, entity + " " + id + " " + field + " must be null")
+}
+
 export function A(hex: string): ethereum.Value {
   return ethereum.Value.fromAddress(Address.fromString(hex))
 }
@@ -114,11 +123,5 @@ export function place(
 // An entity's nullable field that holds nothing. assert.fieldEquals cannot say so: a field set to
 // null is not in the stored entity at all.
 export function unset(entityType: string, id: string, field: string): void {
-  const entity = store.get(entityType, id)
-  if (entity == null) {
-    assert.assertTrue(false, entityType + " " + id + " is not in the store")
-    return
-  }
-  const value = entity.get(field)
-  assert.assertTrue(value === null || value.kind == ValueKind.NULL, entityType + " " + id + " has a " + field)
+  assertNullField(entityType, id, field)
 }

@@ -4,8 +4,9 @@
 #   ./scripts/check-event-totals.sh <ajna-v3 checkout>
 #
 # Pool.pledgedCollateral and Pool.lenderCollateral are never read from chain: the mappings add them
-# up from AddCollateral, RemoveCollateral, DrawDebt, RepayDebt and LoanCalled. That is right only
-# if the pool changes its own two totals by exactly those amounts and nowhere else.
+# up from AddCollateral, RemoveCollateral, DrawDebt, RepayDebt, LoanCalled, ExitRemainderToSurplus
+# and ExitEscrowToSurplus. The handler also checks the exit queue bounds, marked lender counts and
+# escrow balances for both tokens.
 # contract-checks/SubgraphReplayInvariants.t.sol tests that inside the contracts' Foundry suite: it
 # drives a pool through every action that touches collateral, replays each successful call's events
 # with the subgraph's rules, and requires the totals to equal the pool's after every call.
@@ -23,7 +24,7 @@ set -euo pipefail
 RUNS="${RUNS:-300}"
 DEPTH="${DEPTH:-100}"
 QUOTE_DECIMALS="${QUOTE_DECIMALS:-6 18}"
-COLLATERAL_DECIMALS="${COLLATERAL_DECIMALS:-0 6 8 18}"
+COLLATERAL_DECIMALS="${COLLATERAL_DECIMALS:-6 8 18}"
 
 CHECKOUT="${1:?usage: check-event-totals.sh <ajna-v3 checkout>}"
 if [ ! -f "${CHECKOUT}/src/ERC20Pool.sol" ]; then
@@ -61,14 +62,15 @@ for quote in $QUOTE_DECIMALS; do
     # The handler checks the totals inside the call that changed them, and a failed check reverts
     # that call. Without fail_on_revert forge would discard the call and report a pass, so it is
     # set here whatever the checkout's own config says.
-    # forge exits 0 when no test matches, so a pass must also name both tests.
+    # forge exits 0 when no test matches, so a pass must also name all three tests.
     if (cd "$CHECKOUT" && \
         QUOTE_PRECISION="$quote" COLLATERAL_PRECISION="$collateral" \
         FOUNDRY_PROFILE=invariant FOUNDRY_INVARIANT_RUNS="$RUNS" FOUNDRY_INVARIANT_DEPTH="$DEPTH" \
         FOUNDRY_INVARIANT_FAIL_ON_REVERT=true \
-        forge test --mc SubgraphReplayInvariants) > "$log" 2>&1 \
+        forge test --match-path tests/forge/invariants/ERC20Pool/SubgraphReplayInvariants.t.sol --mc SubgraphReplayInvariants) > "$log" 2>&1 \
       && grep -q '^\[PASS\] invariant_subgraph_collateral_totals' "$log" \
-      && grep -q '^\[PASS\] test_subgraph_replay_reaches_every_rule' "$log"; then
+      && grep -q '^\[PASS\] test_subgraph_replay_reaches_every_rule' "$log" \
+      && grep -q '^\[PASS\] test_subgraph_rejects_unsupported_precisions' "$log"; then
       echo "ok (${RUNS} x ${DEPTH} calls)"
     else
       echo "FAILED"

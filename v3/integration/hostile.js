@@ -109,7 +109,7 @@ async function main() {
   async function deployPool(collateral, quote, after = async () => {}) {
     let deployed
     const block = await chain.inOneBlock(async () => {
-      deployed = await chain.send(deployer, factory, "deployPool", [collateral, quote, FIVE_PERCENT])
+      deployed = await chain.send(deployer, factory, "deployPool", [collateral, quote, 30 * 86400, FIVE_PERCENT])
       await after()
     })
     const pool = String(deployed.returned[0]).toLowerCase()

@@ -7,6 +7,8 @@ import {
   BucketBankruptcy,
   DrawDebt,
   ExitDelegate,
+  ExitEscrowToSurplus,
+  ExitForfeited,
   ExitQueueFunded,
   ExitRemainderToSurplus,
   Flashloan,
@@ -32,10 +34,11 @@ import {
   AddCollateral as AddCollateralEvent,
   AddQuoteToken as AddQuoteTokenEvent,
   ApproveLPTransferors as ApproveLPTransferorsEvent,
-  BucketBankruptcy as BucketBankruptcyEvent,
   DecreaseLPAllowance as DecreaseLPAllowanceEvent,
   DrawDebt as DrawDebtEvent,
   ERC20Pool,
+  ExitEscrowToSurplus as ExitEscrowToSurplusEvent,
+  ExitForfeited as ExitForfeitedEvent,
   ExitQueueFunded as ExitQueueFundedEvent,
   ExitRemainderToSurplus as ExitRemainderToSurplusEvent,
   Flashloan as FlashloanEvent,
@@ -61,18 +64,23 @@ import {
   TransferLP as TransferLPEvent,
   UpdateInterestRate as UpdateInterestRateEvent
 } from "../../generated/templates/ERC20Pool/ERC20Pool"
+import {
+  BucketBankruptcy as BucketBankruptcyEvent,
+  ExitRemainderToSurplus as LegacyExitRemainderToSurplusEvent
+} from "../../generated/templates/ERC20PoolDecember/ERC20Pool"
 import { MarkQuoteForWithdrawal as MarkQuoteForWithdrawalEvent } from "../../generated/templates/ERC20PoolLegacy/ERC20Pool"
 
 import { incrementAccountTxCount } from "../utils/account"
-import { ONE_BI } from "../utils/constants"
+import { ONE_BI, ZERO_BD, ZERO_BI } from "../utils/constants"
 import { bigIntArrayToIntArray, decimalToWad, eventId, wadToDecimal } from "../utils/convert"
 import { getPoolDelegateId, setBorrowerDelegates } from "../utils/pool/borrower-delegates"
 import { startBankruptcyEpoch, updateBucket } from "../utils/pool/bucket"
 import {
   advanceQueueHead,
   advanceQueueTail,
-  claimCollateralFromExitQueue,
-  claimQuoteFromExitQueue,
+  claimFromExitQueue,
+  closeExitQueuePlace,
+  debitExitEscrow,
   fundExitQueue,
   openExitQueuePlace
 } from "../utils/pool/exit-queue"
@@ -100,6 +108,18 @@ import { SURPLUS_COLLATERAL, SURPLUS_QUOTE, kickSurplusAuction, takeSurplus } fr
 /*** Lender Event Handlers ***/
 /*****************************/
 
+// A collateral sweep can be logged before the LoanCalled credits that fund it.
+// Keep signed integer totals throughout replay and round only for display.
+function setLenderCollateral(pool: Pool, wad: BigInt): void {
+  pool.lenderCollateralWad = wad
+  pool.lenderCollateral = wadToDecimal(wad)
+}
+
+function setPledgedCollateral(pool: Pool, wad: BigInt): void {
+  pool.pledgedCollateralWad = wad
+  pool.pledgedCollateral = wadToDecimal(wad)
+}
+
 // Counts a lender's action against the pool and the lender, and refreshes the pool.
 function recordLenderAction(event: ethereum.Event, pool: Pool, lender: Address): void {
   countPoolAction(pool)
@@ -118,7 +138,7 @@ function refreshLend(event: ethereum.Event, pool: Pool, index: i32, lender: Addr
 export function handleAddCollateral(event: AddCollateralEvent): void {
   const pool = loadPool(event.address)
   const index = event.params.index.toI32()
-  pool.lenderCollateral = pool.lenderCollateral.plus(wadToDecimal(event.params.amount))
+  setLenderCollateral(pool, pool.lenderCollateralWad.plus(event.params.amount))
   recordLenderAction(event, pool, event.params.actor)
   const bucket = refreshLend(event, pool, index, event.params.actor)
 
@@ -183,12 +203,13 @@ export function handleMoveQuoteToken(event: MoveQuoteTokenEvent): void {
 export function handleRemoveCollateral(event: RemoveCollateralEvent): void {
   const pool = loadPool(event.address)
   const index = event.params.index.toI32()
-  pool.lenderCollateral = pool.lenderCollateral.minus(wadToDecimal(event.params.amount))
+  setLenderCollateral(pool, pool.lenderCollateralWad.minus(event.params.amount))
   recordLenderAction(event, pool, event.params.claimer)
   const bucket = refreshLend(event, pool, index, event.params.claimer)
-  const isExitClaim = claimCollateralFromExitQueue(
+  const isExitClaim = claimFromExitQueue(
     bucket,
     event.params.claimer,
+    ZERO_BI,
     event.params.amount,
     event.params.lpRedeemed
   )
@@ -217,7 +238,7 @@ export function handleRemoveQuoteToken(event: RemoveQuoteTokenEvent): void {
   const index = event.params.index.toI32()
   recordLenderAction(event, pool, event.params.lender)
   const bucket = refreshLend(event, pool, index, event.params.lender)
-  const isExitClaim = claimQuoteFromExitQueue(bucket, event.params.lender, event.params.amount, event.params.lpRedeemed)
+  const isExitClaim = claimFromExitQueue(bucket, event.params.lender, event.params.amount, ZERO_BI, event.params.lpRedeemed)
   if (isExitClaim) bucket.save()
 
   const removeQuoteToken = new RemoveQuoteToken(eventId(event))
@@ -358,22 +379,79 @@ export function handleBucketBankruptcy(event: BucketBankruptcyEvent): void {
   bankruptcy.save()
 }
 
-// This quote leaves the deposit and joins surplus. It never enters the exit escrow.
+// Older December pools swept only quote. In either case the assets come from
+// the live bucket, independently of what remains in escrow.
+export function handleLegacyExitRemainderToSurplus(event: LegacyExitRemainderToSurplusEvent): void {
+  recordRemainder(event, event.params.index.toI32(), event.params.quote, ZERO_BI)
+}
+
 export function handleExitRemainderToSurplus(event: ExitRemainderToSurplusEvent): void {
+  recordRemainder(event, event.params.index.toI32(), event.params.quote, event.params.collateral)
+}
+
+function recordRemainder(event: ethereum.Event, index: i32, quote: BigInt, collateral: BigInt): void {
   const pool = loadPool(event.address)
+  setLenderCollateral(pool, pool.lenderCollateralWad.minus(collateral))
   updatePool(pool, event.block)
   pool.save()
-  const index = event.params.index.toI32()
   const bucket = updateBucket(pool, index, event.block)
   const remainder = new ExitRemainderToSurplus(eventId(event))
   remainder.pool = pool.id
   remainder.bucket = bucket.id
   remainder.index = index
-  remainder.quote = wadToDecimal(event.params.quote)
+  remainder.quote = wadToDecimal(quote)
+  remainder.collateral = wadToDecimal(collateral)
   remainder.blockNumber = event.block.number
   remainder.blockTimestamp = event.block.timestamp
   remainder.transactionHash = event.transaction.hash
   remainder.save()
+}
+
+// The pool logs the unused escrow before the final claim or forfeiture.
+// This residual excludes any payout, and the place is still open at this log.
+export function handleExitEscrowToSurplus(event: ExitEscrowToSurplusEvent): void {
+  const pool = loadPool(event.address)
+  setLenderCollateral(pool, pool.lenderCollateralWad.minus(event.params.collateral))
+  updatePool(pool, event.block)
+  pool.save()
+  const index = event.params.index.toI32()
+  const bucket = updateBucket(pool, index, event.block)
+  debitExitEscrow(bucket, event.params.quote, event.params.collateral)
+  bucket.save()
+
+  const sweep = new ExitEscrowToSurplus(eventId(event))
+  sweep.pool = pool.id
+  sweep.bucket = bucket.id
+  sweep.index = index
+  sweep.quote = wadToDecimal(event.params.quote)
+  sweep.collateral = wadToDecimal(event.params.collateral)
+  sweep.blockNumber = event.block.number
+  sweep.blockTimestamp = event.block.timestamp
+  sweep.transactionHash = event.transaction.hash
+  sweep.save()
+}
+
+// Worth describes the value surrendered. Funding and both kinds of sweep
+// have their own events, so this changes only the holder's place.
+export function handleExitForfeited(event: ExitForfeitedEvent): void {
+  const pool = loadPool(event.address)
+  const index = event.params.index.toI32()
+  recordLenderAction(event, pool, event.params.lender)
+  const bucket = refreshLend(event, pool, index, event.params.lender)
+  closeExitQueuePlace(bucket, event.params.lender)
+  bucket.save()
+
+  const forfeited = new ExitForfeited(eventId(event))
+  forfeited.pool = pool.id
+  forfeited.bucket = bucket.id
+  forfeited.index = index
+  forfeited.lender = event.params.lender
+  forfeited.lp = wadToDecimal(event.params.lp)
+  forfeited.worth = wadToDecimal(event.params.worth)
+  forfeited.blockNumber = event.block.number
+  forfeited.blockTimestamp = event.block.timestamp
+  forfeited.transactionHash = event.transaction.hash
+  forfeited.save()
 }
 
 // The front of a bucket's queue was funded, or given up. Emitted inside the call that brought
@@ -398,6 +476,10 @@ export function handleExitQueueFunded(event: ExitQueueFundedEvent): void {
   funded.quote = wadToDecimal(event.params.quote)
   funded.collateral = wadToDecimal(event.params.collateral)
   funded.queueHead = wadToDecimal(event.params.queueHead)
+  funded.queueStartWad = event.params.queueHead.minus(event.params.lp)
+  funded.queueHeadWad = event.params.queueHead
+  funded.cumulativeQuoteWad = bucket.fundedQuoteWad
+  funded.cumulativeCollateralWad = bucket.fundedCollateralWad
   funded.isGiveUp = event.params.quote.isZero() && event.params.collateral.isZero()
 
   funded.blockNumber = event.block.number
@@ -501,8 +583,9 @@ export function handleTransferLP(event: TransferLPEvent): void {
 //   repayDebt    ExitQueueFunded*, LoanClosed*, RepayDebt
 //   drawDebt     LoanClosed (when it replaces a debt-free loan), DrawDebt
 //   moveLoan     ExitQueueFunded*, MoveLoan, LoanClosed*
-//   improveLoan  ExitQueueFunded*, MoveLoan, LoanClosed, ImproveLoan
-//   callLoan     LoanClosed, ExitQueueFunded*, LoanCalled
+//   improveLoan  ExitQueueFunded*, MoveLoan, ImproveLoan (older pools close the old id)
+//   renewLoan    ExitQueueFunded*, MoveLoan, LoanClosed, RepayDebt*
+//   callLoans    all LoanClosed, funding and sweeps per bucket, then one LoanCalled per loan
 //
 // (* when it applies.) Each handler refreshes what its own event names, so no handler depends
 // on another having run first, except that a loan must have been introduced by an earlier
@@ -520,7 +603,7 @@ function beginLoanAction(event: ethereum.Event, pool: Pool, borrower: Address): 
 export function handleDrawDebt(event: DrawDebtEvent): void {
   const pool = loadPool(event.address)
   beginLoanAction(event, pool, event.params.borrower)
-  pool.pledgedCollateral = pool.pledgedCollateral.plus(wadToDecimal(event.params.collateralPledged))
+  setPledgedCollateral(pool, pool.pledgedCollateralWad.plus(event.params.collateralPledged))
 
   const bucket = updateBucket(pool, event.params.bucketIndex.toI32(), event.block)
   let loan = Loan.load(getLoanEntityId(pool.id, event.params.loanId))
@@ -545,13 +628,28 @@ export function handleDrawDebt(event: DrawDebtEvent): void {
   drawDebt.save()
 }
 
+// A paid renewal emits three consecutive logs for the same source loan:
+// MoveLoan, LoanClosed, RepayDebt. Only the move counts as an action. Look
+// back by transaction hash and log index so other multicall actions still count.
+function isRenewalPayment(event: RepayDebtEvent, loan: Loan): boolean {
+  const index = event.logIndex.toI32()
+  if (index < 2 || !event.params.collateralPulled.isZero() || event.params.quoteRepaid.isZero()) return false
+  const close = LoanClosed.load(event.transaction.hash.concatI32(index - 1))
+  if (close == null || !close.deleted || !close.loan.equals(loan.id)) return false
+  const move = MoveLoan.load(event.transaction.hash.concatI32(index - 2))
+  if (move == null) return false
+  // Loan ids in the store include the pool address.
+  return move.fromLoan.equals(loan.id) && !move.toLoan.equals(loan.id)
+    && move.fromBucket.equals(move.toBucket) && move.debtMoved.gt(ZERO_BD)
+}
+
 export function handleRepayDebt(event: RepayDebtEvent): void {
   const pool = loadPool(event.address)
-  beginLoanAction(event, pool, event.params.borrower)
-  pool.pledgedCollateral = pool.pledgedCollateral.minus(wadToDecimal(event.params.collateralPulled))
+  const loan = loadLoan(pool, event.params.loanId)
+  if (!isRenewalPayment(event, loan)) beginLoanAction(event, pool, event.params.borrower)
+  setPledgedCollateral(pool, pool.pledgedCollateralWad.minus(event.params.collateralPulled))
 
   const bucket = updateBucket(pool, event.params.bucketIndex.toI32(), event.block)
-  const loan = loadLoan(pool, event.params.loanId)
   refreshLoan(pool, loan, event.block)
   loan.save()
   pool.save()
@@ -570,8 +668,8 @@ export function handleRepayDebt(event: RepayDebtEvent): void {
   repayDebt.save()
 }
 
-// Debt moves into a fresh loan, in the same bucket on renewal; collateral alone can
-// move into a loan the borrower already has. The pool's debt and pledged collateral do not change.
+// An improvement keeps the id. Other debt moves open a loan, in the same
+// bucket for a renewal, where debtMoved already excludes any repayment.
 export function handleMoveLoan(event: MoveLoanEvent): void {
   const pool = loadPool(event.address)
   beginLoanAction(event, pool, event.params.borrower)
@@ -580,22 +678,32 @@ export function handleMoveLoan(event: MoveLoanEvent): void {
   const toBucket = updateBucket(pool, event.params.toBucketIndex.toI32(), event.block)
 
   const fromLoan = loadLoan(pool, event.params.fromLoanId)
-  let toLoan = Loan.load(getLoanEntityId(pool.id, event.params.toLoanId))
-  if (toLoan == null) {
-    toLoan = createLoan(pool, event.params.toLoanId, toBucket, event.block)
-    toLoan.movedFrom = fromLoan.id
+  const toId = getLoanEntityId(pool.id, event.params.toLoanId)
+  if (fromLoan.id.equals(toId)) {
+    // Apply each improvement even if a read earlier in this block already saw
+    // the final state. A later deletion zeros loanDetails, and LoanCalled
+    // relies on this bucket because the event itself omits the index.
+    fromLoan.bucket = toBucket.id
+    fromLoan.bucketIndex = toBucket.bucketIndex
+    fromLoan.expiry = event.block.timestamp.plus(pool.loanTerm)
+  } else {
+    let toLoan = Loan.load(toId)
+    if (toLoan == null) {
+      toLoan = createLoan(pool, event.params.toLoanId, toBucket, event.block)
+      toLoan.movedFrom = fromLoan.id
+    }
+    refreshLoan(pool, toLoan, event.block)
+    toLoan.save()
   }
   refreshLoan(pool, fromLoan, event.block)
   fromLoan.save()
-  refreshLoan(pool, toLoan, event.block)
-  toLoan.save()
   pool.save()
 
   const moveLoan = new MoveLoan(eventId(event))
   moveLoan.pool = pool.id
   moveLoan.borrower = event.params.borrower
   moveLoan.fromLoan = fromLoan.id
-  moveLoan.toLoan = toLoan.id
+  moveLoan.toLoan = toId
   moveLoan.fromBucket = fromBucket.id
   moveLoan.toBucket = toBucket.id
   moveLoan.debtMoved = wadToDecimal(event.params.debtMoved)
@@ -607,18 +715,14 @@ export function handleMoveLoan(event: MoveLoanEvent): void {
   moveLoan.save()
 }
 
-// Follows the MoveLoan and LoanClosed of the same call, which have already updated both loans,
-// so this only records who made the move. It is not counted as an action of its own.
+// MoveLoan already updated the loan. Keep the caller without counting another action.
 export function handleImproveLoan(event: ImproveLoanEvent): void {
   const pool = loadPool(event.address)
-  const fromLoan = loadLoan(pool, event.params.fromLoanId)
-  const toLoan = loadLoan(pool, event.params.toLoanId)
-
   const improveLoan = new ImproveLoan(eventId(event))
   improveLoan.pool = pool.id
   improveLoan.caller = event.params.caller
-  improveLoan.fromLoan = fromLoan.id
-  improveLoan.toLoan = toLoan.id
+  improveLoan.fromLoan = getLoanEntityId(pool.id, event.params.fromLoanId)
+  improveLoan.toLoan = getLoanEntityId(pool.id, event.params.toLoanId)
 
   improveLoan.blockNumber = event.block.number
   improveLoan.blockTimestamp = event.block.timestamp
@@ -656,14 +760,9 @@ export function handleLoanCalled(event: LoanCalledEvent): void {
 
   // The lenders', caller's and surplus shares all leave the loan. The lenders' share goes to
   // the loan's bucket; the borrower's remainder, if any, stays on the loan.
-  const lenderCollateral = wadToDecimal(event.params.lenderCollateral)
-  const callerCollateral = wadToDecimal(event.params.callerCollateral)
-  const surplusCollateral = wadToDecimal(event.params.surplusCollateral)
-  pool.pledgedCollateral = pool.pledgedCollateral
-    .minus(lenderCollateral)
-    .minus(callerCollateral)
-    .minus(surplusCollateral)
-  pool.lenderCollateral = pool.lenderCollateral.plus(lenderCollateral)
+  const paid = event.params.lenderCollateral.plus(event.params.callerCollateral).plus(event.params.surplusCollateral)
+  setPledgedCollateral(pool, pool.pledgedCollateralWad.minus(paid))
+  setLenderCollateral(pool, pool.lenderCollateralWad.plus(event.params.lenderCollateral))
 
   const bucket = updateBucket(pool, loan.bucketIndex, event.block)
   refreshLoan(pool, loan, event.block)
@@ -678,9 +777,9 @@ export function handleLoanCalled(event: LoanCalledEvent): void {
   loanCalled.borrower = loan.borrower
   loanCalled.caller = event.params.caller
   loanCalled.debt = wadToDecimal(event.params.debt)
-  loanCalled.lenderCollateral = lenderCollateral
-  loanCalled.callerCollateral = callerCollateral
-  loanCalled.surplusCollateral = surplusCollateral
+  loanCalled.lenderCollateral = wadToDecimal(event.params.lenderCollateral)
+  loanCalled.callerCollateral = wadToDecimal(event.params.callerCollateral)
+  loanCalled.surplusCollateral = wadToDecimal(event.params.surplusCollateral)
 
   loanCalled.blockNumber = event.block.number
   loanCalled.blockTimestamp = event.block.timestamp
