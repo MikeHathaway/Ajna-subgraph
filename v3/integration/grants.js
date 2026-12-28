@@ -118,6 +118,9 @@ async function grantExpectations(chain, grants, events, headBlock, kinds = KINDS
   const contracts = grantContracts(grants)
   const fund = { address: contracts.grantFund.address, iface: FUND }
   const token = { address: contracts.ajnaToken.address, iface: TOKEN }
+  // Delegations and wraps can predate the fund. An eth_call before deployment returns empty bytes.
+  const fundActive = kinds.includes("fund") && headBlock >= contracts.grantFund.startBlock
+  const tokenActive = kinds.includes("token") && headBlock >= contracts.ajnaToken.startBlock
 
   const checks = []
   const field = (entity, id, name, value) =>
@@ -202,11 +205,12 @@ async function grantExpectations(chain, grants, events, headBlock, kinds = KINDS
   /*****************************/
 
   const fundId = fund.address
-  const [currentPeriod] = await read("getDistributionId")
-  const [treasury] = await read("treasury")
-  const totalClaimed = claims.reduce((sum, claim) => sum + claim.reward, 0n)
-  count("GrantFund", events.some((event) => event.kind === "fund") ? 1 : 0)
-  if (events.some((event) => event.kind === "fund")) {
+  const [currentPeriod] = fundActive ? await read("getDistributionId") : [0n]
+  const hasFundEvents = fundActive && events.some((event) => event.kind === "fund")
+  count("GrantFund", hasFundEvents ? 1 : 0)
+  if (hasFundEvents) {
+    const [treasury] = await read("treasury")
+    const totalClaimed = claims.reduce((sum, claim) => sum + claim.reward, 0n)
     field("GrantFund", fundId, "treasury", decimal(treasury))
     field("GrantFund", fundId, "distributionPeriod", currentPeriod === 0n ? null : periodId(currentPeriod))
     field("GrantFund", fundId, "totalDelegationRewardsClaimed", decimal(totalClaimed))
@@ -402,13 +406,13 @@ async function grantExpectations(chain, grants, events, headBlock, kinds = KINDS
 
   // whom each account's votes go to, and the votes each holds, as the token has them now
   const accountList = [...accounts]
-  const tokenAnswers = kinds.includes("token")
+  const tokenAnswers = tokenActive
     ? await readAll(token, accountList.flatMap((account) => [["delegates", [account]], ["getVotes", [account]]]))
     : []
   accountList.forEach((account, i) => {
     const claimed = claims.filter((claim) => claim.voter === account).reduce((sum, claim) => sum + claim.reward, 0n)
     field("Account", account, "rewardsClaimed", decimal(claimed))
-    if (!kinds.includes("token")) return
+    if (!tokenActive) return
     const [delegate] = tokenAnswers[i * 2]
     const [held] = tokenAnswers[i * 2 + 1]
     field("Account", account, "delegatedTo", lower(delegate) === ZERO_ADDRESS ? null : lower(delegate))
