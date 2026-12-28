@@ -137,8 +137,8 @@ export function updatePool(pool: Pool, block: ethereum.Block): void {
   pool.updatedAtTimestamp = block.timestamp
 }
 
-// Counts one action against the pool and both of its tokens. One call to the pool is one action,
-// whatever number of events it emits. The caller saves the pool.
+// Count one primary action against the pool and both tokens. A batch counts each called
+// loan separately. A renewal and its associated repayment count once. The caller saves the pool.
 export function countPoolAction(pool: Pool): void {
   pool.txCount = pool.txCount.plus(ONE_BI)
   incrementTokenTxCounts(pool)

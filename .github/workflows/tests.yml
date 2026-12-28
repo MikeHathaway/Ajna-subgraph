@@ -67,14 +67,30 @@ jobs:
 
       - name: Build Subgraph for each network
         run: |
+          set -o pipefail
           for config in config/*.json; do
             yarn configure "$config"
             yarn codegen
             yarn build
             if [ "$config" = config/sepolia.json ]; then
-              yarn test erc-20-pool-factory
+              yarn test erc-20-pool-factory --recompile
+              yarn test recorded/sepolia --recompile | tee sepolia.log
+              grep -q "replayed the Sepolia checkpoint" sepolia.log
             fi
           done
+
+      - name: Build November and replay December
+        run: |
+          set -o pipefail
+          jq '.deployments |= map(select(.poolVersion == "da4d2560"))' config/sepolia.json > "$RUNNER_TEMP/november.json"
+          yarn configure "$RUNNER_TEMP/november.json"
+          yarn codegen
+          yarn build
+          yarn configure tests/fixtures/december.json
+          yarn codegen
+          yarn build
+          yarn test recorded/december --recompile | tee december.log
+          grep -q "replayed the December chain" december.log
 
       # A manifest with several factories must keep building, and the tests cover every deployment.
       # The fixture also names a grant fund, without which the grant fund's suites do not compile.
