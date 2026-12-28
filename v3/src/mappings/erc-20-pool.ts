@@ -71,6 +71,7 @@ import {
 import { MarkQuoteForWithdrawal as MarkQuoteForWithdrawalEvent } from "../../generated/templates/ERC20PoolLegacy/ERC20Pool"
 
 import { incrementAccountTxCount } from "../utils/account"
+import { MULTI_TERM, poolDeployment } from "../utils/deployments"
 import { ONE_BI, ZERO_BD, ZERO_BI } from "../utils/constants"
 import { bigIntArrayToIntArray, decimalToWad, eventId, wadToDecimal } from "../utils/convert"
 import { getPoolDelegateId, setBorrowerDelegates } from "../utils/pool/borrower-delegates"
@@ -518,7 +519,7 @@ export function handleIncreaseLPAllowance(event: IncreaseLPAllowanceEvent): void
   const pool = loadPool(event.address)
   recordLPManagement(pool, event.params.owner)
 
-  increaseAllowances(pool.id, event.params.owner, event.params.spender, event.params.indexes, event.params.amounts)
+  increaseAllowances(pool, event.params.owner, event.params.spender, event.params.indexes, event.params.amounts)
 }
 
 export function handleDecreaseLPAllowance(event: DecreaseLPAllowanceEvent): void {
@@ -537,13 +538,15 @@ export function handleRevokeLPAllowance(event: RevokeLPAllowanceEvent): void {
 
 // The event gives the total LP transferred but not how much moved in each bucket, and it lists
 // buckets where the owner had no LP. Each bucket is refreshed along with both lenders'
-// positions in it. A transfer does not change pool totals, so the pool is not refreshed.
+// positions in it. A nonzero transfer can be the first bucket touch in a block.
+// The current pool's bucket projection needs that block's pending inflator.
 //
 // The transfer counts as an action on the pool but for neither lender's account: the call is
 // made by the new owner or a transferor they approved, and the event does not say which.
 export function handleTransferLP(event: TransferLPEvent): void {
   const pool = loadPool(event.address)
   countPoolAction(pool)
+  if (!event.params.lp.isZero() && poolDeployment(pool).version == MULTI_TERM) updatePool(pool, event.block)
   pool.save()
 
   // A transfer can name any number of buckets, and each one refreshed costs several contract

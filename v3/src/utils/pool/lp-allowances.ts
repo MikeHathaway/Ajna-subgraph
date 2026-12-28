@@ -1,9 +1,10 @@
 import { BigInt, Bytes, store } from "@graphprotocol/graph-ts"
 
-import { LPAllowance, LPAllowanceList } from "../../../generated/schema"
+import { LPAllowance, LPAllowanceList, Pool } from "../../../generated/schema"
 
-import { MAX_BUCKET_INDEX_BI, ZERO_BI } from "../constants"
+import { MAX_BUCKET_INDEX_BI, ONE_BI, ZERO_BI } from "../constants"
 import { wadToDecimal } from "../convert"
+import { MULTI_TERM, poolDeployment } from "../deployments"
 
 // The pool changes an allowance by exactly the event's amount, so these follow the events
 // without reading the chain. A transfer also clears the allowance it used: see clearAllowances.
@@ -19,14 +20,6 @@ export function getAllowanceListId(poolId: Bytes, lender: Bytes, spender: Bytes)
 
 export function getAllowanceId(allowanceListId: Bytes, index: BigInt): Bytes {
   return allowanceListId.concat(Bytes.fromUTF8("|" + index.toString()))
-}
-
-// The pool does not check an allowance's bucket index: it accepts any uint256. An index past the
-// last bucket is skipped. It could not be stored as an Int (converting one that does not fit
-// aborts the handler, which would halt the subgraph), and it grants nothing, since transferLP
-// rejects it.
-function isBucketIndex(index: BigInt): boolean {
-  return index.le(MAX_BUCKET_INDEX_BI)
 }
 
 function ensureAllowanceList(listId: Bytes, poolId: Bytes, lender: Bytes, spender: Bytes): void {
@@ -52,15 +45,19 @@ function saveOrRemoveAllowance(allowance: LPAllowance): void {
 }
 
 export function increaseAllowances(
-  poolId: Bytes,
+  pool: Pool,
   lender: Bytes,
   spender: Bytes,
   indexes: BigInt[],
   amounts: BigInt[]
 ): void {
+  // increaseLPAllowance accepts any uint256. Filter against transferLP before
+  // converting to Int. Only the older pools accept transfers at index zero.
+  const firstBucket = poolDeployment(pool).version == MULTI_TERM ? ONE_BI : ZERO_BI
+  const poolId = pool.id
   const listId = getAllowanceListId(poolId, lender, spender)
   for (let i = 0; i < indexes.length; i++) {
-    if (!isBucketIndex(indexes[i])) continue
+    if (indexes[i].lt(firstBucket) || indexes[i].gt(MAX_BUCKET_INDEX_BI)) continue
 
     const allowanceId = getAllowanceId(listId, indexes[i])
     let allowance = LPAllowance.load(allowanceId)

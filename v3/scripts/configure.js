@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Renders subgraph.yaml and src/config/deployments.ts for one network, then checks the manifest
+// Renders subgraph.yaml and src/config/*.ts for one network, then checks the manifest
 // against the ABIs and mapping files it names.
 //
 //   yarn configure <network>           reads config/<network>.json
@@ -15,6 +15,7 @@ const fs = require("fs")
 const path = require("path")
 const Mustache = require("mustache")
 const YAML = require("yaml")
+const { EXP2_FACTORS } = require("./bucket-price")
 
 const ROOT = path.join(__dirname, "..")
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/
@@ -224,6 +225,8 @@ function main() {
   fs.writeFileSync(path.join(ROOT, "subgraph.yaml"), manifest)
   fs.mkdirSync(path.join(ROOT, "src", "config"), { recursive: true })
   fs.writeFileSync(path.join(ROOT, "src", "config", "deployments.ts"), deployments)
+  const factors = JSON.stringify(EXP2_FACTORS, null, 2)
+  fs.writeFileSync(path.join(ROOT, "src", "config", "exp2.ts"), "export const EXP2_FACTORS: string[] = " + factors + "\n")
 
   const abiCommit = JSON.parse(read("abis/ajna-v3.lock.json")).commit.slice(0, 8)
   const grants = view.grants ? (view.grants.burnWrappedAjna ? ", grant fund and burn wrapper" : ", grant fund") : ""

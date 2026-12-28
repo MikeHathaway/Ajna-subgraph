@@ -619,23 +619,41 @@ describe("ERC20Pool lender events", () => {
   })
 
   test("a lend read from the pool is worth nothing in a bucket that holds nothing", () => {
+    const par = 4156
     mockPool(new PoolSnapshot())
-    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, par, wad(0))
     // LP is left, but neither deposit nor collateral: the pool reports an exchange rate of 1
     const state = lenderByPool(wad(1000), blockTimestamp(101))
     state.bucketDeposit = wad(0)
-    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, state)
-    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 101, 0, LENDER, INDEX, wad(1000), wad(1000)))
+    mockLenderReverts(deployment().poolInfoUtils, POOL, par, LENDER, state)
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 101, 0, LENDER, par, wad(1000), wad(1000)))
 
-    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpb", "1000")
-    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "liveLpb", "1000")
-    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpbValueInQuote", "0")
+    assert.fieldEquals("Lend", lendId(POOL, par, LENDER), "lpb", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, par, LENDER), "liveLpb", "1000")
+    assert.fieldEquals("Lend", lendId(POOL, par, LENDER), "lpbValueInQuote", "0")
 
-    // collateral alone gives the LP its worth
-    state.bucketCollateral = wad(10)
-    mockLenderReverts(deployment().poolInfoUtils, POOL, INDEX, LENDER, state)
-    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 102, 0, LENDER, INDEX, wad(1), wad(1)))
-    assert.fieldEquals("Lend", lendId(POOL, INDEX, LENDER), "lpbValueInQuote", "1000")
+    // At par, collateral alone gives the LP its worth.
+    state.bucketCollateral = wad(1000)
+    mockLenderReverts(deployment().poolInfoUtils, POOL, par, LENDER, state)
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 102, 0, LENDER, par, wad(1), wad(1)))
+    assert.fieldEquals("Lend", lendId(POOL, par, LENDER), "lpbValueInQuote", "1000")
+  })
+
+  test("prices collateral from the index before the first reader snapshot", () => {
+    const index = 4157
+    mockPool(new PoolSnapshot())
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, index, wad(0))
+    const state = lenderByPool(wad(3), blockTimestamp(101))
+    state.bucketDeposit = wad(0)
+    state.bucketCollateral = wad(2)
+    state.exchangeRate = BigInt.fromString("663349917081260370")
+    mockLenderReverts(deployment().poolInfoUtils, POOL, index, LENDER, state)
+    handleAddQuoteToken(createAddQuoteTokenEvent(POOL, 101, 0, LENDER, index, wad(3), wad(3)))
+
+    // _priceAt(4157) = 995024875621890556. Multiplying a rounded rate loses two wei.
+    const expected = deployment().version == MULTI_TERM ? "1.990049751243781112" : "1.99004975124378111"
+    assert.fieldEquals("Lend", lendId(POOL, index, LENDER), "lpbValueInQuote", expected)
+    assert.fieldEquals("Bucket", bucketId(POOL, index), "updatedAtBlockNumber", "0")
   })
 
   test("a marked lend read from the pool splits into the LP the queue has funded and the rest", () => {
@@ -776,6 +794,35 @@ describe("ERC20Pool lender events", () => {
   })
 })
 
+// Both orderings see identical end-of-block reads. A nonzero transfer can be
+// the first event to touch the bucket even if a deposit follows in the same block.
+function checkTransferAndDeposit(transferFirst: boolean): void {
+  if (deployment().version != MULTI_TERM) return
+  depositQuote(wad(1000), 101)
+  handleIncreaseLPAllowance(
+    createIncreaseLPAllowanceEvent(POOL, 102, 0, LENDER, OTHER_LENDER, [INDEX], [wad(1000)])
+  )
+  const snapshot = new PoolSnapshot()
+  snapshot.poolSize = wad(1100)
+  mockPool(snapshot)
+  mockBucket(INDEX, quoteBucket(wad(1100), wad(1100)))
+  mockLenderIn(INDEX, LENDER, new LenderState())
+  mockLenderIn(INDEX, OTHER_LENDER, unmarkedLender(wad(1100), wad(1100), blockTimestamp(103)))
+
+  const transfer = createTransferLPEvent(POOL, 103, transferFirst ? 0 : 1, LENDER, OTHER_LENDER, [INDEX], wad(1000))
+  const deposit = createAddQuoteTokenEvent(POOL, 103, transferFirst ? 1 : 0, OTHER_LENDER, INDEX, wad(100), wad(100))
+  if (transferFirst) handleTransferLP(transfer)
+  handleAddQuoteToken(deposit)
+  if (!transferFirst) handleTransferLP(transfer)
+
+  const id = bucketId(POOL, INDEX)
+  assert.fieldEquals("Pool", POOL.toHexString(), "updatedAtBlockNumber", "103")
+  assert.fieldEquals("Bucket", id, "updatedAtBlockNumber", "103")
+  assert.fieldEquals("Bucket", id, "deposit", "1100")
+  assert.fieldEquals("Bucket", id, "projectedAtBlockNumber", "103")
+  assert.fieldEquals("Bucket", id, "projectedDeposit", "1100")
+}
+
 describe("ERC20Pool LP events", () => {
   beforeEach(() => {
     createPool(deployment(), POOL, COLLATERAL, QUOTE, new PoolSnapshot(), CREATED_AT)
@@ -783,6 +830,26 @@ describe("ERC20Pool LP events", () => {
 
   afterEach(() => {
     clearStore()
+  })
+
+  test("updates the projection after a transfer followed by a deposit in the same block", () => {
+    checkTransferAndDeposit(true)
+  })
+
+  test("updates the projection after a deposit followed by a transfer in the same block", () => {
+    checkTransferAndDeposit(false)
+  })
+
+  test("only stores allowances at indexes accepted by transferLP for this version", () => {
+    handleIncreaseLPAllowance(
+      createIncreaseLPAllowanceEvent(POOL, 101, 0, LENDER, OTHER_LENDER, [0, 1, 7388, 7389], [wad(1), wad(1), wad(1), wad(1)])
+    )
+    assert.fieldEquals("LPAllowance", allowanceId(LENDER, OTHER_LENDER, 1), "amount", "1")
+    assert.fieldEquals("LPAllowance", allowanceId(LENDER, OTHER_LENDER, 7388), "amount", "1")
+    assert.notInStore("LPAllowance", allowanceId(LENDER, OTHER_LENDER, 7389))
+    const zero = allowanceId(LENDER, OTHER_LENDER, 0)
+    if (deployment().version == MULTI_TERM) assert.notInStore("LPAllowance", zero)
+    else assert.fieldEquals("LPAllowance", zero, "amount", "1")
   })
 
   test("TransferLP moves the lend to the new owner and clears the allowance it used", () => {
@@ -846,6 +913,7 @@ describe("ERC20Pool LP events", () => {
     assert.fieldEquals("TransferLP", eventEntityId(event), "lp", "0")
     assert.entityCount("Bucket", 0)
     assert.entityCount("Lend", 0)
+    assert.fieldEquals("Pool", POOL.toHexString(), "updatedAtBlockNumber", CREATED_AT.toString())
     // the pool still deleted the allowances it was called with
     assert.entityCount("LPAllowance", 0)
     assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "2")

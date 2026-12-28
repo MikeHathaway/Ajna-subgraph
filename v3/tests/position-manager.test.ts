@@ -27,7 +27,6 @@ import {
   mockBucketInfo,
   mockBucketInfoReverts,
   mockPoolBucketBalances,
-  mockPoolBucketRateReverts,
   mockPoolBucketBalancesRevert,
   mockLender,
   mockLoanTerm,
@@ -408,6 +407,15 @@ describe("PositionManager LP", () => {
     assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "0")
   })
 
+  test("refreshes the existing NFT bucket even when the owner transfers no additional LP", () => {
+    if (deployment().version != MULTI_TERM) return
+    mintWithLp(wad(100))
+    handleTransferLP(createTransferLPEvent(POOL, 103, 0, LENDER, manager(), [INDEX], wad(0)))
+    handleMemorializePosition(createMemorializePositionEvent(manager(), 103, 1, LENDER, TOKEN_ID, [INDEX]))
+    assert.fieldEquals("Bucket", bucketId(POOL, INDEX), "projectedAtBlockNumber", "103")
+    assert.fieldEquals("PositionLend", positionLendId(manager(), TOKEN_ID, INDEX), "lpb", "100")
+  })
+
   test("memorializing into a bucket again adds to the position's LP there", () => {
     mintWithLp(wad(100))
 
@@ -544,11 +552,23 @@ describe("PositionManager LP", () => {
     assert.fieldEquals("PositionLend", id, "quoteValueUpdatedAtBlockNumber", "104")
   })
 
+  test("values collateral-only NFT liquidity before the first reader snapshot", () => {
+    const index = 4157
+    mint(manager(), POOL, TOKEN_ID, LENDER, 101)
+    mockBucketInfoReverts(deployment().poolInfoUtils, POOL, index, wad(0))
+    mockPoolBucketBalances(POOL, index, wad(3), wad(2), wad(0), BigInt.fromString("663349917081260370"))
+    mockPositionLp(index, wad(3), 102)
+    handleMemorializePosition(createMemorializePositionEvent(manager(), 102, 0, LENDER, TOKEN_ID, [index]))
+    const id = positionLendId(manager(), TOKEN_ID, index)
+    const expected = deployment().version == MULTI_TERM ? "1.990049751243781112" : "1.99004975124378111"
+    assert.fieldEquals("PositionLend", id, "lpbValueInQuote", expected)
+    assert.fieldEquals("PositionLend", id, "quoteValueUpdatedAtBlockNumber", "102")
+  })
+
   test("keeps the LP balance and dates the last quote value when both pricing routes fail", () => {
     mint(manager(), POOL, TOKEN_ID, LENDER, 101)
     mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
-    mockPoolBucketBalances(POOL, INDEX, wad(100), wad(1), wad(0), wad(2))
-    mockPoolBucketRateReverts(POOL, INDEX)
+    mockPoolBucketBalancesRevert(POOL, INDEX)
     mockPositionLp(INDEX, wad(10), 102)
     handleMemorializePosition(createMemorializePositionEvent(manager(), 102, 0, LENDER, TOKEN_ID, [INDEX]))
     const id = positionLendId(manager(), TOKEN_ID, INDEX)

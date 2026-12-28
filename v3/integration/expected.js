@@ -622,8 +622,8 @@ async function expectations(chain, scenario, events, alias) {
       const listId = address + utf8("|") + alias(owner).slice(2) + utf8("|") + alias(spender).slice(2)
       const id = listId + utf8(`|${index}`)
       const [amount] = await read(address, POOL, "lpAllowance", [index, spender, owner])
-      // the pool accepts an allowance at an index that is no bucket, which the subgraph does not store
-      if (amount === 0n || index > LAST_BUCKET) {
+      // Only allowances at indexes accepted by this version's transferLP are usable.
+      if (amount === 0n || index > LAST_BUCKET || (latest && index === 0n)) {
         absent("LPAllowance", id)
       } else {
         allowanceCount += 1
