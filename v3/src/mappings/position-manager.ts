@@ -25,8 +25,9 @@ import {
 import { ensureAccount, incrementAccountTxCount } from "../utils/account"
 import { ONE_BI } from "../utils/constants"
 import { bigIntArrayToIntArray, eventId, wadToDecimal } from "../utils/convert"
+import { MULTI_TERM, poolDeployment } from "../utils/deployments"
 import { updateBucket } from "../utils/pool/bucket"
-import { loadPool } from "../utils/pool/pool"
+import { loadPool, updatePool } from "../utils/pool/pool"
 import { getPositionId, loadOrCreatePositionManager, loadPosition, updatePositionLend } from "../utils/position"
 
 // A network can hold several PositionManagers, one per pool factory, and their token ids overlap.
@@ -144,6 +145,13 @@ export function handleMemorializePosition(event: MemorializePositionEvent): void
   const position = loadPosition(event.address, event.params.tokenId)
   const pool = loadPool(Address.fromBytes(position.pool))
   incrementAccountTxCount(event.params.lender)
+
+  // A zero TransferLP skips the pool snapshot, but the NFT can already
+  // hold LP in one of these buckets and need a fresh projection.
+  if (!pool.updatedAtBlockNumber.equals(event.block.number) && poolDeployment(pool).version == MULTI_TERM) {
+    updatePool(pool, event.block)
+    pool.save()
+  }
 
   const indexes = event.params.indexes
   for (let i = 0; i < indexes.length; i++) {

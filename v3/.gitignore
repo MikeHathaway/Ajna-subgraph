@@ -1,6 +1,7 @@
 # written by `yarn configure`
 subgraph.yaml
 src/config/deployments.ts
+src/config/exp2.ts
 
 # matchstick
 tests/.bin/

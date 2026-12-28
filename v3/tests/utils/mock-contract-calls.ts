@@ -253,12 +253,6 @@ export function mockPoolBucketBalancesRevert(pool: Address, index: i32): void {
     .reverts()
 }
 
-export function mockPoolBucketRateReverts(pool: Address, index: i32): void {
-  createMockedFunction(pool, "bucketExchangeRate", "bucketExchangeRate(uint256):(uint256)")
-    .withArgs([indexValue(index)])
-    .reverts()
-}
-
 export function mockEmptyBucketBalances(pool: Address, index: i32): void {
   mockPoolBucketBalances(pool, index, ZERO_BI, ZERO_BI, ZERO_BI, ONE_WAD_BI)
 }

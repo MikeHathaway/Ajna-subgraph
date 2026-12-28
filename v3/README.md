@@ -34,7 +34,7 @@ yarn test erc-20-pool-factory --recompile
 yarn test recorded/sepolia --recompile
 ```
 
-`yarn configure` accepts a network name or a JSON path. It writes `subgraph.yaml` and `src/config/deployments.ts`, both untracked. Run codegen after changing the config and recompile Matchstick tests so they pick up the new deployment list.
+`yarn configure` accepts a network name or a JSON path. It generates the untracked manifest and the deployment and price constants in `src/config/`. Run codegen after changing the config and recompile Matchstick tests so they pick up the new deployment list.
 
 For the full unit suite and the [recorded chain](#the-recorded-chain), use the two-factory test fixture.
 
@@ -98,7 +98,7 @@ Reader calls can revert during a failed interest projection, before deployment o
 
 - **Pool.** The last full snapshot and `updatedAtBlockNumber` survive the failure. `t0debt` still comes directly from the pool. `UpdateInterestRate` can update `borrowRate` and recalculate `lendRate` with the last observed utilization, or zero before the first snapshot.
 - **Bucket.** `t0debt` is read directly. A new bucket starts with zero balances and snapshot block zero. During a historical bankruptcy the pool can supply LP, collateral, deposit, exchange rate and queue bounds. `balancesAtBlockNumber` dates those balances. `updatedAtBlockNumber` dates the full reader snapshot. `projectedAtBlockNumber` dates the separate pending-interest projection.
-- **Lend.** `quoteValueSource` identifies the reader or the pool at `updatedAtBlockNumber`. Both December readers include pending interest on live LP. The November reader and direct pool fallback use checkpointed balances. The fallback adds funded worth from `lenderExit`. On `c31e2286` it uses exact bucket inputs when the price is known. Without a price, or on older pools, it uses the checkpointed exchange rate. If both paths fail, the row stays as it was.
+- **Lend.** `quoteValueSource` identifies the reader or the pool at `updatedAtBlockNumber`. Both December readers include pending interest on live LP. The November reader and direct pool fallback use checkpointed balances. The fallback adds funded worth from `lenderExit`. On `c31e2286` it values collateral with the last observed bucket price or derives that fixed price from the index using the contract’s integer arithmetic. Older pools use the checkpointed exchange rate. If both paths fail, the row stays as it was.
 - **Loan.** Loan details come directly from the pool. When the pool reader fails, an active loan uses the stored inflator for `thresholdPrice` and the lender claim. A failed claim or stop read leaves the prior claim snapshot and its block intact.
 - **PositionLend.** LP comes from the manager. The pool can supply balances and the exchange rate if the reader fails. If valuation also fails, the previous value and `quoteValueUpdatedAtBlockNumber` are retained. Zero means the position LP has never been priced.
 
@@ -164,7 +164,7 @@ A PositionManager issues NFTs that hold LP for their owners. Each pool factory h
   - A memorialize lists every bucket passed to the call. A bucket where the owner held no LP is listed too, and changes nothing.
   - A move takes only quote that is not lent out, so it can leave LP in the bucket it moves from.
 - **How LP is read.** None of these events says how much LP the position holds afterwards. Each `PositionLend` an event names is read from the manager, at most once per block, and removed when that read returns zero LP.
-- **Value.** `PositionLend.lpbValueInQuote` uses checkpointed balances at `quoteValueUpdatedAtBlockNumber`. With a known price, `c31e2286` uses the bucket's full-precision LP conversion, including its conditional virtual offset and one final division. Older pools use the rounded exchange rate. Empty buckets value LP at zero. The manager's aggregate `Lend` can include pending interest and differ from the sum of individual NFT snapshots.
+- **Value.** `PositionLend.lpbValueInQuote` uses checkpointed balances at `quoteValueUpdatedAtBlockNumber`. Even before the first reader snapshot, `c31e2286` uses the bucket's full-precision LP conversion, including its conditional virtual offset and one final division. Older pools use the rounded exchange rate. Empty buckets value LP at zero. The manager's aggregate `Lend` can include pending interest and differ from the sum of individual NFT snapshots.
 - **Deposit times.** On `c31e2286`, `lenderInfo` and `getPositionInfo` return LP only. `Lend.depositTime` and `PositionLend.depositTime` are null there. Older versions retain recorded timestamps.
 - **Owner.** `Position.owner` follows the NFT's transfers. Mints and burns also emit ERC721 transfers. The mappings store these as `Mint` and `Burn`, reserving `Transfer` for changes between holders.
 - **Burn.** A burned position is removed. The events about it stay, and name it by `positionManager` and `tokenId`. `Burn.lender` is the address that burned it, which can be an address approved for it, and `Burn.owner` is its owner.
@@ -194,7 +194,7 @@ The v2 subgraph's Ajna token, grant fund and burn wrapper entities are not part 
 | `Account` | `lends`, `loans`, `exitQueuePlaces` and `positions` are derived. `pools` and the liquidation, reserve auction and grant fields are gone. |
 | `BorrowerDelegate` | New. |
 | `LPAllowanceList` | `allowances` is derived, and an empty list is kept. Ids are built from the raw address bytes. |
-| `LPAllowance` | Adds `allowanceList` and `amountWad`. An allowance for an index that is not a bucket, which the pool accepts, is not stored. |
+| `LPAllowance` | Adds `allowanceList` and `amountWad`. Only indexes accepted by `transferLP` are stored. The range is 1–7388 on `c31e2286` and 0–7388 on older pools. |
 | `LPTransferor` | Replaces `LPTransferorList`: one entity for each transferor a lender has approved, with `pool`, `lender` and `transferor`, in place of one list for each lender. A pool does not limit how many a lender approves, and a list is stored again in full each time it changes. |
 | `PoolCreated` | Adds `collateralToken`, `quoteToken` and `loanTerm`. `poolType` is gone. |
 | `AddQuoteToken`, `MoveQuoteToken`, `RemoveQuoteToken` | `lup` is gone. |
@@ -237,7 +237,7 @@ yarn graph deploy --node <admin URL> --ipfs <IPFS URL> ajna-v3
     --block-hash 0x3651d6f5ebeea0453fb9f7f8f7aecb231128924b1155956f0c054e9094e90056
   ```
 
-  At that Sepolia block, expect one pool per factory. The new tWETH/tUSDC pool [`0xf2da177582285417b3df1d95dfbd47713b978c43`](https://sepolia.etherscan.io/tx/0xcbb3286db9c040214c026e0fe1a9585da6f51369c72043e309f36e8103c61e21) has a 2,592,000-second term, `borrowRate` and `rateAtTarget` of 0.05, and zero deposits and debt. A manager entity may be absent until its first event. Omit both flags to check the latest indexed block. Review the RPC and index hashes in the output. Historical GraphQL metadata may omit the index hash.
+  At that Sepolia block, expect one pool per factory. The new tWETH/tUSDC pool [`0xf2da177582285417b3df1d95dfbd47713b978c43`](https://sepolia.etherscan.io/tx/0xcbb3286db9c040214c026e0fe1a9585da6f51369c72043e309f36e8103c61e21) has a 2,592,000-second term, `borrowRate` and `rateAtTarget` of 0.05, and zero deposits and debt. A manager entity may be absent until its first event. Omit both flags to check the latest indexed block. With `--block` alone, historical GraphQL metadata can omit the index hash. With `--block-hash`, the RPC and graph-node must both confirm the requested height and hash. The checkpoint queries use that hash.
 
 To try a network on a local graph-node first, start the one in `integration/docker-compose.yml` pointed at it, then deploy as above with `http://localhost:8020` and `http://localhost:5001`:
 
@@ -258,7 +258,7 @@ Indexing costs one `eth_call` for each contract read, and reads decide how fast 
 | A position's LP in a bucket | 3% | one read for each bucket a position event names |
 | Tokens, their scales in the pool, and loan terms | 3% | once each |
 
-These historical figures predate the new claim and bucket projections. On `c31e2286`, an active loan also reads `loanStop` and `loanClaim`. A bucket with a fresh pool snapshot can read `bucketDepositAt`. Successful reads are cached within a block. A `TransferLP` that moved no LP reads nothing.
+These historical figures predate the new claim and bucket projections. On `c31e2286`, an active loan also reads `loanStop` and `loanClaim`. A nonzero LP transfer refreshes the pool before reading `bucketDepositAt`, so the projection uses the same pending inflator regardless of event order. Successful reads are cached within a block. A `TransferLP` that moved no LP reads nothing.
 
 ## ABIs
 

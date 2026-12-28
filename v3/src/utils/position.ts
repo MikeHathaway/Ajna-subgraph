@@ -7,7 +7,7 @@ import { Bucket, Pool, Position, PositionLend, PositionManager } from "../../gen
 import { ONE_WAD_BI, ZERO_BD, ZERO_BI } from "./constants"
 import { decimalToWad, wadToDecimal } from "./convert"
 import { PositionManagerOld } from "../../generated/PositionManager/PositionManagerOld"
-import { lpQuoteValue } from "./math"
+import { fallbackPrice, lpQuoteValue } from "./math"
 import { deploymentForPositionManager, MULTI_TERM, poolDeployment } from "./deployments"
 import { updateBucket } from "./pool/bucket"
 import { ensureFactory } from "./pool/pool-factory"
@@ -72,9 +72,9 @@ function lpValueInQuote(lp: BigInt, bucket: Bucket, block: ethereum.Block, multi
     if (balances.reverted) return null
     if (balances.value.value1.isZero() && balances.value.value2.isZero()) return ZERO_BD
     const b = balances.value
-    const price = bucket.priceWad
-    if (multiTerm && (price !== null || b.value1.isZero())) {
-      return wadToDecimal(lpQuoteValue(lp, b.value0, b.value2, b.value1, price !== null ? price : ZERO_BI))
+    if (multiTerm) {
+      const price = fallbackPrice(bucket.bucketIndex, b.value1, bucket.priceWad)
+      return wadToDecimal(lpQuoteValue(lp, b.value0, b.value2, b.value1, price))
     }
     const exchangeRate = pool.try_bucketExchangeRate(index)
     if (exchangeRate.reverted) return null

@@ -30,6 +30,7 @@ const path = require("path")
 const { Interface } = require("@ethersproject/abi")
 
 const { Chain } = require("./chain")
+const { bucketPriceAt } = require("../scripts/bucket-price")
 const { decodedEvents, networkScenario, sourcesFor } = require("./events")
 const { decimal, expectations } = require("./expected")
 
@@ -102,8 +103,12 @@ async function poolRates(chain, pool, snapshotBlock, lastUpdate) {
   return { borrowRate, rateAtTarget, utilization, lendRate: wmul(wmul(borrowRate, LENDER_SHARE), utilization), rateBlock }
 }
 
-// A historical _meta queried by number can legitimately omit its hash. In that
-// case still verify the RPC checkpoint and report which hash was unavailable.
+function blockArgument(number, hash) {
+  return hash ? `block: { hash: "${hash}" }` : `block: { number: ${number} }`
+}
+
+// A historical _meta by number may omit its hash. For an explicit pin, ask
+// graph-node for that hash and use the same selector for the entity queries.
 async function checkpoint(chain, tip, args, metaAt) {
   let head = tip.block.number
   let expected
@@ -118,19 +123,21 @@ async function checkpoint(chain, tip, args, metaAt) {
     }
   }
   if (head > tip.block.number) throw new Error(`the subgraph is at block ${tip.block.number}; requested ${head}`)
-  const indexed = head === tip.block.number ? tip : await metaAt(head)
-  if (indexed?.block?.number !== head) throw new Error(`subgraph block ${head} unavailable`)
-  if (indexed.hasIndexingErrors) throw new Error(`the subgraph has indexing errors at block ${head}`)
   const block = await chain.rpc("eth_getBlockByNumber", ["0x" + head.toString(16), false])
   if (!block || Number(block.number) !== head || !/^0x[0-9a-f]{64}$/i.test(block.hash)) {
     throw new Error(`RPC block ${head} unavailable`)
   }
   const hash = block.hash.toLowerCase()
   if (expected && expected !== hash) throw new Error(`RPC block ${head} hash ${hash}, expected ${expected}`)
+  const at = blockArgument(head, expected)
+  const indexed = !expected && head === tip.block.number ? tip : await metaAt(at)
+  if (indexed?.block?.number !== head) throw new Error(`subgraph block ${head} unavailable`)
+  if (indexed.hasIndexingErrors) throw new Error(`the subgraph has indexing errors at block ${head}`)
+  if (expected && !indexed.block.hash) throw new Error(`subgraph block ${head} hash unavailable, expected ${expected}`)
   if (indexed.block.hash && indexed.block.hash.toLowerCase() !== hash) {
     throw new Error(`subgraph block ${head} hash ${indexed.block.hash}, RPC hash ${hash}`)
   }
-  return { head, hash, indexedHash: indexed.block.hash || null }
+  return { head, hash, indexedHash: indexed.block.hash || null, at }
 }
 
 // Match the pool's integer division once, before converting any field to BigDecimal.
@@ -158,8 +165,8 @@ async function main() {
     throw new Error("usage: reconcile.js <subgraph query URL> [config file [--block NUMBER [--block-hash HASH]]]")
   }
 
-  const metaAt = async (head) => {
-    const at = head === undefined ? "" : `(block: { number: ${head} })`
+  const metaAt = async (selector) => {
+    const at = selector ? `(${selector})` : ""
     return (await graphql(url, `{ _meta${at} { block { number hash } hasIndexingErrors } }`))._meta
   }
   const meta = await metaAt()
@@ -167,23 +174,28 @@ async function main() {
 
   let scenario
   let chain
+  let at
   if (configFile) {
     // a real network: its deployments from the config, its pools from the factories, and
     // everything compared at one block common to both sources
     if (!process.env.RPC_URL) throw new Error("set RPC_URL to an endpoint of the network the subgraph indexes")
     chain = new Chain(process.env.RPC_URL)
     const config = JSON.parse(fs.readFileSync(configFile, "utf8"))
-    const { head, hash, indexedHash } = await checkpoint(chain, meta, args, metaAt)
+    const point = await checkpoint(chain, meta, args, metaAt)
+    const { head, hash, indexedHash } = point
+    at = point.at
     console.log(`Reconciling block ${head} (RPC hash ${hash}, index hash ${indexedHash || "unavailable"})`)
     scenario = await networkScenario(chain, config, head)
   } else {
     scenario = JSON.parse(fs.readFileSync(path.join(OUT, "scenario.json"), "utf8"))
+    at = blockArgument(scenario.headBlock)
     chain = new Chain(process.env.RPC_URL || scenario.rpcUrl)
     if (meta.block.number < scenario.headBlock) {
       throw new Error(`the subgraph is at block ${meta.block.number}; the scenario ends at ${scenario.headBlock}`)
     }
   }
   const head = scenario.headBlock
+  const snapshotAt = (block) => block === head ? at : blockArgument(block)
 
   // how the graph-node names each entity's queries, and which of its fields are references
   const schema = (
@@ -262,7 +274,6 @@ async function main() {
     }
   }
 
-  const at = `block: { number: ${head} }`
   const events = await decodedEvents(chain, scenario)
   const rateUpdates = latestRateUpdates(events)
   // the graph-node indexes the scenario's own addresses, so nothing is renamed
@@ -289,7 +300,7 @@ async function main() {
   const poolAt = (pool) => ({ address: pool, iface: sourcesFor(deploymentOf[pool]).pool.iface })
 
   async function pendingInflator(pool, block) {
-    const snapshot = await graphql(url, `{ pool(id: "${pool}", block: { number: ${block} }) { updatedAtBlockNumber } }`)
+    const snapshot = await graphql(url, `{ pool(id: "${pool}", ${snapshotAt(block)}) { updatedAtBlockNumber } }`)
     if (Number(snapshot.pool.updatedAtBlockNumber) !== block) return null
     return (await chain.call(infoOf(pool), "poolLoansInfo", [pool], block))[1]
   }
@@ -488,8 +499,6 @@ async function main() {
     }
   }
 
-  // A bucket price is fixed by its index. Use the last price the mapping could
-  // have observed by the valuation block, even when that block's reader reverted.
   async function positionWorth(lend, lp, block) {
     if (lp === 0n) return 0n
     const pool = poolAt(lend.pool.id)
@@ -497,13 +506,8 @@ async function main() {
     const [supply, collateral, deposit] = await chain.call(pool, "bucketInfo", [index], block)
     if (deposit === 0n && collateral === 0n) return 0n
     if (latest(pool.address)) {
-      if (collateral === 0n) return lpQuoteValue(lp, supply, deposit, collateral, 0n)
-      const snapshot = await graphql(url, `{ bucket(id: "${lend.bucket.id}", block: { number: ${block} }) { updatedAtBlockNumber } }`)
-      const priceBlock = Number(snapshot.bucket.updatedAtBlockNumber)
-      if (priceBlock > 0) {
-        const [price] = await chain.call(infoOf(pool.address), "bucketInfo", [pool.address, index], priceBlock)
-        return lpQuoteValue(lp, supply, deposit, collateral, price)
-      }
+      const price = collateral === 0n ? 0n : bucketPriceAt(index)
+      return lpQuoteValue(lp, supply, deposit, collateral, price)
     }
     const [rate] = await chain.call(pool, "bucketExchangeRate", [index], block)
     return lp * rate / WAD
@@ -559,7 +563,7 @@ async function main() {
       throw new Error(`the subgraph is at block ${meta.block.number}; the hostile transactions end at ${hostile.headBlock}`)
     }
     const before = failures.length
-    await run(hostile.checks, `block: { number: ${hostile.headBlock} }`)
+    await run(hostile.checks, blockArgument(hostile.headBlock))
     console.log(
       `${hostile.checks.length - (failures.length - before)} of ${hostile.checks.length} checks hold after the hostile tokens and arguments, at block ${hostile.headBlock}`
     )

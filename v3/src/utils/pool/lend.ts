@@ -7,7 +7,7 @@ import { PoolInfoUtils } from "../../../generated/templates/ERC20Pool/PoolInfoUt
 import { ensureAccount } from "../account"
 import { ONE_WAD_BI, ZERO_BI } from "../constants"
 import { wadToDecimal } from "../convert"
-import { lpQuoteValue } from "../math"
+import { fallbackPrice, lpQuoteValue } from "../math"
 import { ERC20PoolOld } from "../../../generated/templates/ERC20Pool/ERC20PoolOld"
 import { MULTI_TERM, poolDeployment } from "../deployments"
 
@@ -27,7 +27,7 @@ class LenderPosition {
 }
 
 // The pool values live LP at the stored inflator. The current reader also includes interest
-// pending since that checkpoint. Use the full precision inputs if the bucket price is known.
+// pending since that checkpoint. Keep the current pool's full precision even before reader deployment.
 //
 // Null if the pool does not answer either.
 function lenderPositionFromPool(pool: ERC20Pool, index: BigInt, lender: Address, lp: BigInt, multiTerm: boolean, price: BigInt | null): LenderPosition | null {
@@ -50,9 +50,8 @@ function lenderPositionFromPool(pool: ERC20Pool, index: BigInt, lender: Address,
   const bucketCall = pool.try_bucketInfo(index)
   if (bucketCall.reverted) return null
   const b = bucketCall.value
-  if (multiTerm && (price !== null || b.value1.isZero())) {
-    // No price is needed for a quote-only bucket, even before the reader exists.
-    const worth = lpQuoteValue(liveLp, b.value0, b.value2, b.value1, price !== null ? price : ZERO_BI)
+  if (multiTerm) {
+    const worth = lpQuoteValue(liveLp, b.value0, b.value2, b.value1, fallbackPrice(index.toI32(), b.value1, price))
     return new LenderPosition(marked, liveLp, worth, fundedWorth)
   }
   const rateCall = pool.try_bucketExchangeRate(index)
