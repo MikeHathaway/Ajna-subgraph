@@ -109,7 +109,15 @@ function checkManifest(manifestText) {
     const { mapping } = source
     const abiName = source.source.abi
 
+    // graph build flattens ABI paths per source. Distinct ABI names alone
+    // cannot prevent one version from overwriting another in the IPFS bundle.
+    const abiFiles = new Map()
     for (const abi of mapping.abis) {
+      const basename = path.basename(abi.file)
+      if (abiFiles.has(basename) && abiFiles.get(basename) !== abi.file) {
+        problems.add(`${source.name} has conflicting ABI files named ${basename}`)
+      }
+      abiFiles.set(basename, abi.file)
       if (!fs.existsSync(path.join(ROOT, abi.file))) problems.add(`${abi.file} does not exist`)
     }
     const abiEntry = mapping.abis.find((abi) => abi.name === abiName)
