@@ -35,7 +35,8 @@ type Token @entity(immutable: false) {
 # Ajna v3 has one factory per loan term. A token pair has at most one pool per factory.
 type PoolFactory @entity(immutable: false) {
   id: Bytes!                # factory address
-  loanTerm: BigInt!         # term of every loan in this factory's pools, in seconds
+  poolVersion: String!
+  loanTerm: BigInt          # only single-term factories expose this
   poolCount: BigInt!        # number of pools deployed by the factory
   pools: [Pool!]! @derivedFrom(field: "factory")
   # the factory's PositionManager, once it has emitted an event
@@ -53,7 +54,7 @@ type Pool @entity(immutable: false) {
   # Immutable multipliers from native token units to WAD, fixed separately by each pool.
   quoteTokenScale: BigInt!
   collateralScale: BigInt!
-  # actions performed on the pool; a call that emits several events is counted once
+  # Primary actions. Count each called loan and count a renewal with repayment once.
   txCount: BigInt!
 
   # DEPOSITS AND DEBT
@@ -67,8 +68,7 @@ type Pool @entity(immutable: false) {
   borrowRate: BigDecimal!            # annual interest rate paid by borrowers
   rateAtTarget: BigDecimal!          # borrow rate the adaptive curve gives at target utilization
   utilization: BigDecimal!           # debt over deposits, at most 1
-  # annual rate lenders earn on average: borrowRate * utilization * 0.96. A bucket's own rate
-  # depends on how much of that bucket's deposit is lent.
+  # Nominal estimate (borrowRate * utilization * 0.96), before individual loan cutoffs.
   lendRate: BigDecimal!
 
   # TOKEN BALANCES
@@ -80,6 +80,9 @@ type Pool @entity(immutable: false) {
   # COLLATERAL OWED
   # The pool changes these two by exactly the amounts in its events, so they are added up from
   # the events rather than read.
+  pledgedCollateralWad: BigInt!
+  lenderCollateralWad: BigInt!
+  inflatorWad: BigInt!
   pledgedCollateral: BigDecimal!     # collateral held on loans, owed to borrowers
   lenderCollateral: BigDecimal!      # collateral held in buckets and exit escrow, owed to lenders
 
@@ -147,6 +150,20 @@ type Bucket @entity(immutable: false) {
   # collateral that reach the bucket fund the places in the order they were marked: the funded LP
   # leaves the bucket, and what paid for it waits in escrow for the lender to claim. Positions on
   # the queue are measured in LP. On bankruptcy the pool supplies the final head and tail.
+  escrowQuoteWad: BigInt!
+  escrowCollateralWad: BigInt!
+  fundedQuoteWad: BigInt!
+  fundedCollateralWad: BigInt!
+  markedLenders: BigInt!
+  # Exact inputs for LP valuation at the last successful bucketInfo read.
+  priceWad: BigInt
+  lpbWad: BigInt
+  collateralWad: BigInt
+  depositWad: BigInt
+  # Pending interest at projectedAtBlockNumber, independent of checkpointed balances.
+  projectedDeposit: BigDecimal
+  projectedLent: BigDecimal
+  projectedAtBlockNumber: BigInt
   bankruptcyTime: BigInt!        # most recent bankruptcy timestamp, or zero
   queueHead: BigDecimal!         # LP the queue has funded or given up so far
   queueTail: BigDecimal!         # LP marked so far; queueTail - queueHead is marked LP still waiting in the bucket
@@ -179,7 +196,7 @@ type Lend @entity(immutable: false) {
   # Contract that supplied the valuation at updatedAtBlockNumber. The current reader projects pending
   # interest, the November reader uses checkpointed interest, and the pool uses its checkpointed rate.
   quoteValueSource: Bytes!
-  depositTime: BigInt!          # timestamp the pool records for the lender's last deposit
+  depositTime: BigInt           # timestamp the pool records for the lender's last deposit
 
   # EXIT QUEUE
   # As read when the Lend was last refreshed. The queue can fund a marked lender's LP without an
@@ -211,6 +228,8 @@ type ExitQueuePlace @entity(immutable: false) {
   lpb: BigDecimal!              # LP left in the place: what was marked, less what claims have redeemed
   queueStartWad: BigInt!        # queueStart as the contract's exact integer (1e18 per LP)
   lpbWad: BigInt!               # lpb as the contract's exact integer (1e18 per LP)
+  claimedQuoteWad: BigInt!
+  claimedCollateralWad: BigInt!
   markedAtBlockNumber: BigInt!
   markedAtTimestamp: BigInt!
 }
@@ -222,8 +241,8 @@ enum LoanStatus {
 }
 
 # A borrower can hold any number of loans in a pool. Each is drawn from a single bucket and has
-# its own collateral, debt and expiry. A loan never takes on more debt and never changes bucket:
-# moving its debt, improving the loan or renewing it opens a new one. Loans are kept after they close.
+# its own collateral, debt and expiry. An improvement can rebook the same ID in another bucket.
+# Loans are kept after they close.
 #
 # A loan with debt can be called by anyone once the block timestamp is past its expiry, or while
 # its collateral at the bucket price is worth less than 1.05 times its debt.
@@ -245,7 +264,12 @@ type Loan @entity(immutable: false) {
   # pool's own check, so do not decide whether a loan can be called by comparing it with the
   # bucket price.
   thresholdPrice: BigDecimal!
-  inflatorAtDraw: BigDecimal    # recorded by the loan at draw; null if deleted before the first end-of-block read
+  inflatorAtDraw: BigDecimal    # last observed at draw or improvement
+  stopInflator: BigDecimal
+  skipped: BigDecimal
+  lenderClaim: BigDecimal
+  claimInflator: BigDecimal
+  claimAtBlockNumber: BigInt
   expiry: BigInt!               # timestamp after which the loan can be called whatever its collateral
   movedFrom: Loan               # loan whose debt was moved to open this one, if it was opened by a move
   movedTo: [Loan!]! @derivedFrom(field: "movedFrom")
@@ -389,7 +413,7 @@ type PositionLend @entity(immutable: false) {
   lpbValueInQuote: BigDecimal!
   # Zero until the reader or the pool supplies a value. LP balance and deposit time update independently.
   quoteValueUpdatedAtBlockNumber: BigInt!
-  depositTime: BigInt!          # deposit time the manager records for the position's LP in the bucket
+  depositTime: BigInt           # deposit time the manager records for the position's LP in the bucket
   updatedAtBlockNumber: BigInt!
   updatedAtTimestamp: BigInt!
 }
@@ -403,6 +427,7 @@ type PoolCreated @entity(immutable: true) {
   id: Bytes!                # transaction hash + log index
   pool: Pool!
   factory: PoolFactory!
+  loanTerm: BigInt!
   collateralToken: Bytes!   # address of the pool's collateral token
   quoteToken: Bytes!        # address of the pool's quote token
   blockNumber: BigInt!
@@ -538,7 +563,33 @@ type BucketBankruptcy @entity(immutable: true) {
   transactionHash: Bytes!
 }
 
+type ExitForfeited @entity(immutable: true) {
+  id: Bytes!
+  pool: Pool!
+  bucket: Bucket!
+  lender: Bytes!
+  index: Int!
+  lp: BigDecimal!
+  worth: BigDecimal!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
+type ExitEscrowToSurplus @entity(immutable: true) {
+  id: Bytes!
+  pool: Pool!
+  bucket: Bucket!
+  index: Int!
+  quote: BigDecimal!
+  collateral: BigDecimal!
+  blockNumber: BigInt!
+  blockTimestamp: BigInt!
+  transactionHash: Bytes!
+}
+
 type ExitRemainderToSurplus @entity(immutable: true) {
+  collateral: BigDecimal!
   id: Bytes!
   pool: Pool!
   bucket: Bucket!
@@ -559,6 +610,10 @@ type ExitQueueFunded @entity(immutable: true) {
   lp: BigDecimal!           # LP that left the queue and the bucket
   quote: BigDecimal!        # quote moved from the bucket's deposit to its exit escrow
   collateral: BigDecimal!   # collateral moved from the bucket to its exit escrow
+  queueStartWad: BigInt!
+  queueHeadWad: BigInt!
+  cumulativeQuoteWad: BigInt!
+  cumulativeCollateralWad: BigInt!
   queueHead: BigDecimal!    # the queue's head after this event, in LP
   # true if nothing was escrowed: the LP was worth less than one quote token unit and was given
   # up for no payment

@@ -1,9 +1,18 @@
-import { createMockedFunction } from "matchstick-as"
-import { Address, BigInt, Bytes, ethereum } from "@graphprotocol/graph-ts"
+import { assert, createMockedFunction } from "matchstick-as"
+import { Address, BigInt, Bytes, ethereum, store, ValueKind } from "@graphprotocol/graph-ts"
 
 // Building blocks for tests generated from a recorded chain (integration/record.js): contract
 // reads mocked with what the chain returned, and events placed where the chain emitted them.
 // The names are short because generated tests use them thousands of times.
+
+// AssemblyScript setters can either omit a nullable field or put a NULL
+// Value in the entity. Check the row exists before accepting either form.
+export function assertNullField(entity: string, id: string, field: string): void {
+  const row = store.get(entity, id)
+  assert.assertNotNull(row, entity + " " + id + " missing")
+  const value = row!.get(field)
+  assert.assertTrue(value === null || value.kind == ValueKind.NULL, entity + " " + id + " " + field + " must be null")
+}
 
 export function A(hex: string): ethereum.Value {
   return ethereum.Value.fromAddress(Address.fromString(hex))

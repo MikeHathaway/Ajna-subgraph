@@ -17,9 +17,7 @@ const { defaultAbiCoder: coder } = require("@ethersproject/abi")
 
 const { interfaceOf } = require("./chain")
 
-const POOL = interfaceOf("ERC20Pool")
-const FACTORY = interfaceOf("ERC20PoolFactory")
-const MANAGER = interfaceOf("PositionManager")
+const { sourcesFor } = require("./events")
 const TOKEN = interfaceOf("tokens/ERC20")
 
 const ZERO_ADDRESS = "0x" + "00".repeat(20)
@@ -42,6 +40,8 @@ const EVENT_ENTITY = {
   SetExitDelegates: "SetExitDelegates",
   BucketBankruptcy: "BucketBankruptcy",
   ExitRemainderToSurplus: "ExitRemainderToSurplus",
+  ExitEscrowToSurplus: "ExitEscrowToSurplus",
+  ExitForfeited: "ExitForfeited",
   ExitQueueFunded: "ExitQueueFunded",
   TransferLP: "TransferLP",
   DrawDebt: "DrawDebt",
@@ -67,6 +67,12 @@ const EVENT_ENTITY = {
   Approval: "Approval",
   ApprovalForAll: "ApprovalForAll"
 }
+
+// A renewal's old id is deleted. Only its accompanying repayment can use it again.
+const SECONDARY = new Set([
+  "LoanClosed", "ImproveLoan", "UpdateInterestRate", "InterestUpdateFailure", "ExitQueueFunded",
+  "BucketBankruptcy", "ExitEscrowToSurplus", "ExitRemainderToSurplus"
+])
 
 const utf8 = (text) => Buffer.from(text, "utf8").toString("hex")
 
@@ -175,6 +181,10 @@ async function expectations(chain, scenario, events, alias) {
     if (event.kind === "factory") {
       pools[args.pool_.toLowerCase()] = {
         deployment: event.deployment,
+        created: event,
+        actions: 0,
+        renewals: new Map(),
+        funding: new Map(),
         collateral: args.collateral_.toLowerCase(),
         quote: args.quote_.toLowerCase(),
         buckets: new Set(),
@@ -214,6 +224,9 @@ async function expectations(chain, scenario, events, alias) {
     }
 
     const pool = pools[event.address]
+    const repayment = name === "RepayDebt" && pool.renewals.has(args.loanId) &&
+      pool.renewals.get(args.loanId) === event.transactionHash
+    if (!SECONDARY.has(name) && !repayment) pool.actions += 1
     const lend = (index, address) => {
       const lender = address.toLowerCase()
       const key = pairKey(index, lender)
@@ -222,13 +235,27 @@ async function expectations(chain, scenario, events, alias) {
         pool.lends.set(key, { index, lender, block: event.block, epoch: pool.bankruptcies.get(index) || 0 })
       }
     }
-    const loan = (loanId) => {
-      if (!pool.loans.has(loanId)) pool.loans.set(loanId, { firstBlock: event.block })
+    const loan = (loanId, index) => {
+      if (!pool.loans.has(loanId)) pool.loans.set(loanId, { firstBlock: event.block, booked: event.block, index })
       return pool.loans.get(loanId)
     }
     const allowance = (owner, spender, index) =>
       pool.allowances.set(pairKey(owner, spender, index), { owner: owner.toLowerCase(), spender: spender.toLowerCase(), index })
 
+    // Claims can leave the LP cursor in place. Replay the amounts that are unavailable
+    // from the lenderExit getter and check the cursor and remaining LP against it below.
+    if (name === "RemoveQuoteToken" || name === "RemoveCollateral") {
+      const place = pool.marks.get(pairKey(args.index, (args.lender || args.claimer).toLowerCase()))
+      const claimed = place !== undefined && place.lp > 0n
+      field(name, eventId(event), "isExitClaim", claimed)
+      if (claimed) {
+        if (args.lpRedeemed > 0n) {
+          place.lp -= args.lpRedeemed
+          place.claimedQuote = place.claimedCollateral = 0n
+        } else if (name === "RemoveQuoteToken") place.claimedQuote += args.amount
+        else place.claimedCollateral += args.amount
+      }
+    }
     const isMark = name === "MarkQuoteForWithdrawal" || name === "MarkForWithdrawal"
     if (name === "AddQuoteToken" || name === "RemoveQuoteToken" || isMark) {
       pool.buckets.add(args.index)
@@ -237,9 +264,13 @@ async function expectations(chain, scenario, events, alias) {
       if (name === "RemoveQuoteToken" && args.amount === 0n && args.lpRedeemed > 0n) {
         field(name, eventId(event), "amount", "0")
         field(name, eventId(event), "lpRedeemed", decimal(args.lpRedeemed))
-        field(name, eventId(event), "isExitClaim", true)
       }
-      if (isMark) pool.marks.set(pairKey(args.index, args.lender), { index: args.index, lender: args.lender })
+      if (isMark) {
+        const lender = args.lender.toLowerCase()
+        pool.marks.set(pairKey(args.index, lender), {
+          index: args.index, lender, lp: args.lp, claimedQuote: 0n, claimedCollateral: 0n
+        })
+      }
     } else if (name === "AddCollateral") {
       pool.buckets.add(args.index)
       lend(args.index, args.actor)
@@ -258,11 +289,28 @@ async function expectations(chain, scenario, events, alias) {
       pool.buckets.add(args.index)
       pool.bankruptcies.set(args.index, event.block)
       field("BucketBankruptcy", eventId(event), "lpForfeited", decimal(args.lpForfeited))
-    } else if (name === "ExitRemainderToSurplus") {
+    } else if (name === "ExitRemainderToSurplus" || name === "ExitEscrowToSurplus") {
       pool.buckets.add(args.index)
-      field("ExitRemainderToSurplus", eventId(event), "quote", decimal(args.quote))
+      field(name, eventId(event), "quote", decimal(args.quote))
+      field(name, eventId(event), "collateral", decimal(args.collateral ?? 0n))
+    } else if (name === "ExitForfeited") {
+      pool.buckets.add(args.index)
+      lend(args.index, args.lender)
+      const place = pool.marks.get(pairKey(args.index, args.lender.toLowerCase()))
+      if (!place || place.lp !== args.lp) throw new Error(`forfeiture differs from marked LP at ${eventId(event)}`)
+      place.lp = 0n
+      field(name, eventId(event), "lp", decimal(args.lp))
+      field(name, eventId(event), "worth", decimal(args.worth))
     } else if (name === "ExitQueueFunded") {
       pool.buckets.add(args.index)
+      const funded = pool.funding.get(args.index) || { quote: 0n, collateral: 0n }
+      funded.quote += args.quote
+      funded.collateral += args.collateral
+      pool.funding.set(args.index, funded)
+      field(name, eventId(event), "queueStartWad", args.queueHead - args.lp)
+      field(name, eventId(event), "queueHeadWad", args.queueHead)
+      field(name, eventId(event), "cumulativeQuoteWad", funded.quote)
+      field(name, eventId(event), "cumulativeCollateralWad", funded.collateral)
     } else if (name === "TransferLP") {
       for (const index of args.indexes) {
         if (args.lp !== 0n) {
@@ -273,13 +321,20 @@ async function expectations(chain, scenario, events, alias) {
       }
     } else if (name === "DrawDebt" || name === "RepayDebt") {
       pool.buckets.add(args.bucketIndex)
-      loan(args.loanId)
+      loan(args.loanId, args.bucketIndex)
+    } else if (name === "LoanClosed") {
+      if (args.deleted) loan(args.loanId).deleted = event.block
     } else if (name === "MoveLoan") {
       pool.buckets.add(args.fromBucketIndex).add(args.toBucketIndex)
-      loan(args.fromLoanId)
-      // a loan the pool has not named before was opened by this move
-      if (!pool.loans.has(args.toLoanId)) loan(args.toLoanId).movedFrom = args.fromLoanId
+      const from = loan(args.fromLoanId, args.fromBucketIndex)
+      if (args.fromLoanId === args.toLoanId) {
+        from.index = args.toBucketIndex
+        from.booked = event.block
+      } else if (!pool.loans.has(args.toLoanId)) {
+        loan(args.toLoanId, args.toBucketIndex).movedFrom = args.fromLoanId
+      }
       if (args.fromBucketIndex === args.toBucketIndex && args.debtMoved > 0n) {
+        pool.renewals.set(args.fromLoanId, event.transactionHash)
         const id = eventId(event)
         field("MoveLoan", id, "fromLoan", loanEntityId(event.address, args.fromLoanId))
         field("MoveLoan", id, "toLoan", loanEntityId(event.address, args.toLoanId))
@@ -287,7 +342,12 @@ async function expectations(chain, scenario, events, alias) {
         field("MoveLoan", id, "toBucket", bucketId(event.address, args.toBucketIndex))
       }
     } else if (name === "LoanCalled") {
-      loan(args.loanId).call = eventId(event)
+      const called = loan(args.loanId)
+      called.call = eventId(event)
+      field(name, called.call, "bucket", bucketId(event.address, called.index))
+      for (const share of ["lenderCollateral", "callerCollateral", "surplusCollateral"]) {
+        field(name, called.call, share, decimal(args[share]))
+      }
     } else if (name === "SetBorrowerDelegates") {
       for (const delegate of args.delegates) {
         pool.delegates.set(pairKey(args.borrower, delegate), { borrower: args.borrower.toLowerCase(), delegate: delegate.toLowerCase() })
@@ -320,6 +380,7 @@ async function expectations(chain, scenario, events, alias) {
 
   let factoryCount = 0
   for (const [i, deployment] of scenario.deployments.entries()) {
+    const FACTORY = sourcesFor(deployment).factory.iface
     const factory = deployment.factory.address
     const [deployed] = await read(factory, FACTORY, "getNumberOfDeployedPools")
     const indexed = Object.values(pools).filter((pool) => pool.deployment === i).length
@@ -330,7 +391,9 @@ async function expectations(chain, scenario, events, alias) {
       continue
     }
     factoryCount += 1
-    field("PoolFactory", alias(factory), "loanTerm", (await read(factory, FACTORY, "loanTerm"))[0])
+    const term = deployment.poolVersion === "c31e2286" ? null : (await read(factory, FACTORY, "loanTerm"))[0]
+    field("PoolFactory", alias(factory), "poolVersion", deployment.poolVersion)
+    field("PoolFactory", alias(factory), "loanTerm", term)
     field("PoolFactory", alias(factory), "poolCount", deployed)
   }
   count("PoolFactory", factoryCount)
@@ -339,6 +402,7 @@ async function expectations(chain, scenario, events, alias) {
   // ones it gave the factory, which the pool keeps as a scale.
   count("Token", Object.keys(tokens).length)
   for (const [token, { poolCount, pool, role, block }] of Object.entries(tokens)) {
+    const POOL = sourcesFor(scenario.deployments[pools[pool].deployment]).pool.iface
     const [scale] = await read(pool, POOL, role === "quote" ? "quoteTokenScale" : "collateralScale")
     field("Token", token, "name", await tokenText(chain, token, "name", block))
     field("Token", token, "symbol", await tokenText(chain, token, "symbol", block))
@@ -362,15 +426,30 @@ async function expectations(chain, scenario, events, alias) {
 
   for (const [address, pool] of Object.entries(pools)) {
     const deployment = scenario.deployments[pool.deployment]
-    const [loanTerm] = await read(deployment.factory.address, FACTORY, "loanTerm")
+    const sources = sourcesFor(deployment)
+    const POOL = sources.pool.iface
+    const latest = deployment.poolVersion === "c31e2286"
+    const [loanTerm] = await read(address, POOL, "loanTerm")
+    const pair = [pool.collateral, pool.quote]
+    if (latest) {
+      if (pool.created.args.loanTerm_ !== loanTerm) throw new Error(`PoolCreated term disagrees with pool ${address}`)
+      pair.push(loanTerm)
+    }
+    const [registered] = await read(deployment.factory.address, sources.factory.iface, "deployedPool", pair)
+    if (registered.toLowerCase() !== address) throw new Error(`factory lookup disagrees with pool ${address}`)
+    field("PoolCreated", eventId(pool.created), "loanTerm", loanTerm)
+    field("Pool", address, "txCount", pool.actions)
     field("Pool", address, "factory", alias(deployment.factory.address))
     field("Pool", address, "loanTerm", loanTerm)
     field("Pool", address, "collateralToken", pool.collateral)
     field("Pool", address, "quoteToken", pool.quote)
 
     // totals the subgraph adds up from events, against the pool's own
-    field("Pool", address, "pledgedCollateral", decimal((await read(address, POOL, "pledgedCollateral"))[0]))
-    field("Pool", address, "lenderCollateral", decimal((await read(address, POOL, "lenderCollateral"))[0]))
+    for (const key of ["pledgedCollateral", "lenderCollateral"]) {
+      const [amount] = await read(address, POOL, key)
+      field("Pool", address, key, decimal(amount))
+      field("Pool", address, key + "Wad", amount)
+    }
     field("Pool", address, "t0debt", decimal((await read(address, POOL, "totalT0Debt"))[0]))
     field("Pool", address, "interestUpdateFailures", pool.failures)
     const [quoteScale] = await read(address, POOL, "quoteTokenScale")
@@ -414,6 +493,11 @@ async function expectations(chain, scenario, events, alias) {
       field("Bucket", id, "queueTailWad", queueTail)
       field("Bucket", id, "escrowQuote", decimal(escrowQuote))
       field("Bucket", id, "escrowCollateral", decimal(escrowCollateral))
+      field("Bucket", id, "escrowQuoteWad", escrowQuote)
+      field("Bucket", id, "escrowCollateralWad", escrowCollateral)
+      field("Bucket", id, "fundedQuoteWad", pool.funding.get(index)?.quote ?? 0n)
+      field("Bucket", id, "fundedCollateralWad", pool.funding.get(index)?.collateral ?? 0n)
+      if (latest) field("Bucket", id, "markedLenders", (await read(address, POOL, "bucketMarkedLenders", [index]))[0])
     }
 
     // Active and marked LP agree with the head of the chain. A retired epoch can retain an
@@ -439,12 +523,12 @@ async function expectations(chain, scenario, events, alias) {
       field("Lend", id, "lender", alias(lender))
       field("Lend", id, "bucketIndex", index)
       field("Lend", id, "lpb", decimal(lp))
-      field("Lend", id, "depositTime", depositTime)
+      field("Lend", id, "depositTime", depositTime ?? null)
       field("Lend", id, "marked", marked)
     }
 
     // exit queue places: one for each lender who is still marked
-    for (const { index, lender } of pool.marks.values()) {
+    for (const { index, lender, claimedQuote, claimedCollateral } of pool.marks.values()) {
       const id = lendId(address, index, lender)
       const [marked, queueStart] = await read(address, POOL, "lenderExit", [index, lender])
       if (!marked) {
@@ -455,10 +539,13 @@ async function expectations(chain, scenario, events, alias) {
       const [lp] = await read(address, POOL, "lenderInfo", [index, lender])
       field("ExitQueuePlace", id, "queueStartWad", queueStart)
       field("ExitQueuePlace", id, "lpbWad", lp)
+      field("ExitQueuePlace", id, "claimedQuoteWad", claimedQuote)
+      field("ExitQueuePlace", id, "claimedCollateralWad", claimedCollateral)
     }
 
     // loans: every loan the pool has named is kept, in the state the pool holds it in
     let withDebt = 0
+    const liveLoans = new Map()
     for (const [loanId, noted] of pool.loans) {
       loanCount += 1
       const id = loanEntityId(address, loanId)
@@ -466,7 +553,10 @@ async function expectations(chain, scenario, events, alias) {
       const status = t0Debt !== 0n ? "Active" : collateral !== 0n ? "DebtFree" : "Closed"
       if (t0Debt !== 0n) withDebt += 1
       field("Loan", id, "loanId", loanId)
-      field("Loan", id, "borrower", loanId.slice(0, 42))
+      const borrower = loanId.slice(0, 42)
+      liveLoans.set(borrower, (liveLoans.get(borrower) || 0n) + (status === "Closed" ? 0n : 1n))
+      field("Loan", id, "borrower", borrower)
+      field("Loan", id, "createdAtBlockNumber", noted.firstBlock)
       field("Loan", id, "counter", BigInt("0x" + loanId.slice(42)))
       field("Loan", id, "status", status)
       field("Loan", id, "t0debt", decimal(t0Debt))
@@ -477,13 +567,21 @@ async function expectations(chain, scenario, events, alias) {
         field("Loan", id, "expiry", expiry)
         field("Loan", id, "inflatorAtDraw", decimal(inflatorAtDraw))
       } else {
-        // A loan deleted in its opening block never had observable draw details.
-        const initial = await chain.call({ address, iface: POOL }, "loanDetails", [loanId], noted.firstBlock)
-        const observed = initial[1] !== 0n || initial[2] !== 0n
-        field("Loan", id, "inflatorAtDraw", observed ? decimal(initial[6]) : null)
+        // Improvements rebook the same id. The last observable draw inflator
+        // is the value before the deletion block, even with another move in it.
+        if (!noted.deleted) throw new Error(`missing LoanClosed deletion for ${id}`)
+        const last = noted.firstBlock === noted.deleted ? null :
+          await chain.call({ address, iface: POOL }, "loanDetails", [loanId], noted.deleted - 1)
+        field("Loan", id, "inflatorAtDraw", last ? decimal(last[6]) : null)
+        field("Loan", id, "bucketIndex", noted.index)
+        field("Loan", id, "expiry", BigInt(await chain.timestamp(noted.booked)) + loanTerm)
       }
       if (noted.movedFrom) field("Loan", id, "movedFrom", loanEntityId(address, noted.movedFrom))
       if (noted.call) field("Loan", id, "call", noted.call)
+    }
+    for (const [borrower, expected] of liveLoans) {
+      const [actual] = await read(address, POOL, "liveLoanCount", [borrower])
+      if (actual !== expected) throw new Error(`live loan count mismatch in ${address} for ${borrower}: ${actual} != ${expected}`)
     }
     field("Pool", address, "loansCount", withDebt)
 
@@ -552,6 +650,7 @@ async function expectations(chain, scenario, events, alias) {
   let positionCount = 0
   let positionLendCount = 0
   for (const [address, manager] of Object.entries(managers)) {
+    const MANAGER = sourcesFor(scenario.deployments[manager.deployment]).manager.iface
     let live = 0
     for (const [tokenId, position] of manager.tokens) {
       const id = positionId(address, tokenId)
@@ -586,7 +685,7 @@ async function expectations(chain, scenario, events, alias) {
           field("PositionLend", lendEntityId, "position", id)
           field("PositionLend", lendEntityId, "bucketIndex", index)
           field("PositionLend", lendEntityId, "lpb", decimal(lp))
-          field("PositionLend", lendEntityId, "depositTime", depositTime)
+          field("PositionLend", lendEntityId, "depositTime", depositTime ?? null)
         }
       }
     }

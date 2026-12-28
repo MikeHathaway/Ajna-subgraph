@@ -3,6 +3,7 @@ import { Address, BigInt, Bytes } from "@graphprotocol/graph-ts"
 
 import {
   handleDrawDebt,
+  handleExitRemainderToSurplus,
   handleImproveLoan,
   handleLoanCalled,
   handleLoanClosed,
@@ -11,15 +12,16 @@ import {
   handleSetBorrowerDelegates
 } from "../src/mappings/erc-20-pool"
 import { Loan } from "../generated/schema"
-import { Deployment, allDeployments } from "../src/utils/deployments"
+import { Deployment, MULTI_TERM, allDeployments } from "../src/utils/deployments"
 import { getPoolDelegateId } from "../src/utils/pool/borrower-delegates"
 import { getBucketId } from "../src/utils/pool/bucket"
 import { getLoanEntityId, loanBorrower, loanCounter } from "../src/utils/pool/loan"
 import { THIRTY_DAYS, blockTimestamp, eventEntityId, loanId, testAddress, wad, wadOf } from "./utils/common"
-import { handlePoolCreated } from "../src/mappings/erc-20-pool-factory"
-import { createPool, createPoolCreatedEvent } from "./utils/erc-20-pool-factory-utils"
+import { createPool, createPoolCreatedEvent, dispatchPoolCreated } from "./utils/erc-20-pool-factory-utils"
+import { F, U, returns, reverts } from "./utils/replay"
 import {
   createDrawDebtEvent,
+  createExitRemainderToSurplusEvent,
   createImproveLoanEvent,
   createLoanCalledEvent,
   createLoanClosedEvent,
@@ -246,7 +248,7 @@ describe("ERC20Pool loan events", () => {
     clearStore()
     mockPoolSnapshotReverts(deployment().poolInfoUtilsMulticall, POOL)
     mockPoolT0Debt(POOL, wad(0))
-    handlePoolCreated(createPoolCreatedEvent(deployment().factory, POOL, COLLATERAL, QUOTE, CREATED_AT, 0))
+    dispatchPoolCreated(createPoolCreatedEvent(deployment().factory, POOL, COLLATERAL, QUOTE, CREATED_AT, 0))
     mockPoolT0Debt(POOL, wad(1000))
     mockStoredInflator(POOL, wad(1), blockTimestamp(101))
     mockBucketDebt(INDEX, wad(1000), wad(0))
@@ -486,7 +488,134 @@ describe("ERC20Pool loan events", () => {
     assert.fieldEquals("Pool", POOL.toHexString(), "pledgedCollateral", "20")
   })
 
-  test("improveLoan: MoveLoan, LoanClosed, then ImproveLoan move the whole loan to a new one", () => {
+  test("a paid renewal counts once and the following repayment of its successor counts separately", () => {
+    openLoan1()
+    mockPoolDebt(wad(700))
+    mockBucketDebt(INDEX, wad(700), wad(0))
+    mockDeletedLoan(POOL, LOAN_1)
+    mockLoan(POOL, LOAN_2, BORROWER, liveLoan(wad(700), wad(20), wadOf("36.75"), INDEX, 102))
+    const move = createMoveLoanEvent(POOL, 102, 4, BORROWER, LOAN_1, LOAN_2, INDEX, INDEX, wad(800), wad(20))
+    handleMoveLoan(move)
+    handleLoanClosed(createLoanClosedEvent(POOL, 102, 5, BORROWER, LOAN_1, true))
+    const payment = createRepayDebtEvent(POOL, 102, 6, BORROWER, LOAN_1, INDEX, wad(200), wad(0))
+    handleRepayDebt(payment)
+    assert.fieldEquals("RepayDebt", eventEntityId(payment), "loan", loanEntityId(POOL, LOAN_1))
+    assert.fieldEquals("RepayDebt", eventEntityId(payment), "quoteRepaid", "200")
+    assert.fieldEquals("MoveLoan", eventEntityId(move), "debtMoved", "800")
+    assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "2")
+    assert.fieldEquals("Token", QUOTE.toHexString(), "txCount", "2")
+    assert.fieldEquals("Account", BORROWER.toHexString(), "txCount", "2")
+
+    handleRepayDebt(createRepayDebtEvent(POOL, 102, 7, BORROWER, LOAN_2, INDEX, wad(100), wad(0)))
+    assert.entityCount("RepayDebt", 2)
+    assert.fieldEquals("Loan", loanEntityId(POOL, LOAN_2), "t0debt", "700")
+    assert.fieldEquals("Pool", POOL.toHexString(), "loansCount", "1")
+    assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "3")
+    assert.fieldEquals("Token", COLLATERAL.toHexString(), "txCount", "3")
+    assert.fieldEquals("Account", BORROWER.toHexString(), "txCount", "3")
+  })
+
+  test("a repayment just after a free renewal belongs to the successor and is a separate action", () => {
+    openLoan1()
+    mockPoolDebt(wad(700))
+    mockBucketDebt(INDEX, wad(700), wad(0))
+    mockDeletedLoan(POOL, LOAN_1)
+    mockLoan(POOL, LOAN_2, BORROWER, liveLoan(wad(700), wad(20), wadOf("36.75"), INDEX, 102))
+    handleMoveLoan(createMoveLoanEvent(POOL, 102, 0, BORROWER, LOAN_1, LOAN_2, INDEX, INDEX, wad(1000), wad(20)))
+    handleLoanClosed(createLoanClosedEvent(POOL, 102, 1, BORROWER, LOAN_1, true))
+    handleRepayDebt(createRepayDebtEvent(POOL, 102, 2, BORROWER, LOAN_2, INDEX, wad(300), wad(0)))
+    assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "3")
+  })
+
+  test("repeated same-id improvements change the bucket and term while preserving the original loan", () => {
+    openLoan1()
+    const best = HIGHER_PRICE_INDEX - 1
+    const id = loanEntityId(POOL, LOAN_1)
+    mockBucketDebt(INDEX, wad(0), wad(0))
+    mockBucketDebt(HIGHER_PRICE_INDEX, wad(0), wad(0))
+    mockBucketDebt(best, wad(1000), wad(0))
+    const improved = liveLoan(wad(1000), wad(20), wadOf("52.5"), best, 102)
+    improved.inflatorAtDraw = wadOf("1.02")
+    const snapshot = new PoolSnapshot()
+    snapshot.inflator = improved.inflatorAtDraw
+    snapshot.t0debt = wad(1000)
+    snapshot.debt = wad(1020)
+    mockPoolSnapshot(deployment().poolInfoUtilsMulticall, POOL, snapshot)
+    mockLoan(POOL, LOAN_1, BORROWER, improved)
+    handleMoveLoan(createMoveLoanEvent(POOL, 102, 0, BORROWER, LOAN_1, LOAN_1, INDEX, HIGHER_PRICE_INDEX, wad(1020), wad(20)))
+    handleImproveLoan(createImproveLoanEvent(POOL, 102, 1, KEEPER, LOAN_1, LOAN_1))
+    // The reader already saw the final state. The event stream is still in the middle bucket.
+    assert.fieldEquals("Loan", id, "bucket", bucketId(HIGHER_PRICE_INDEX))
+    handleMoveLoan(createMoveLoanEvent(POOL, 102, 2, BORROWER, LOAN_1, LOAN_1, HIGHER_PRICE_INDEX, best, wad(1020), wad(20)))
+    handleImproveLoan(createImproveLoanEvent(POOL, 102, 3, KEEPER, LOAN_1, LOAN_1))
+    assert.entityCount("Loan", 1)
+    assert.entityCount("ImproveLoan", 2)
+    assert.entityCount("LoanClosed", 0)
+    assert.assertTrue(storedLoan(id).movedFrom === null)
+    assert.fieldEquals("Loan", id, "createdAtBlockNumber", "101")
+    assert.fieldEquals("Loan", id, "expiry", expiryOf(102).toString())
+    assert.fieldEquals("Loan", id, "inflatorAtDraw", "1.02")
+    assert.fieldEquals("Loan", id, "bucket", bucketId(best))
+    assert.fieldEquals("Loan", id, "bucketIndex", best.toString())
+    assert.fieldEquals("Bucket", bucketId(INDEX), "t0debt", "0")
+    assert.fieldEquals("Bucket", bucketId(best), "t0debt", "1000")
+    assert.fieldEquals("Pool", POOL.toHexString(), "loansCount", "1")
+    assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "3")
+  })
+
+  test("an improvement followed by deletion keeps the improved terms and last observed draw inflator", () => {
+    openLoan1()
+    mockPoolDebt(wad(0))
+    mockBucketDebt(INDEX, wad(0), wad(0))
+    mockBucketDebt(HIGHER_PRICE_INDEX, wad(0), wad(0))
+    mockDeletedLoan(POOL, LOAN_1)
+    handleMoveLoan(createMoveLoanEvent(POOL, 102, 0, BORROWER, LOAN_1, LOAN_1, INDEX, HIGHER_PRICE_INDEX, wad(1000), wad(20)))
+    handleImproveLoan(createImproveLoanEvent(POOL, 102, 1, KEEPER, LOAN_1, LOAN_1))
+    handleLoanClosed(createLoanClosedEvent(POOL, 102, 2, BORROWER, LOAN_1, true))
+    handleRepayDebt(createRepayDebtEvent(POOL, 102, 3, BORROWER, LOAN_1, HIGHER_PRICE_INDEX, wad(1000), wad(20)))
+    const id = loanEntityId(POOL, LOAN_1)
+    assert.fieldEquals("Loan", id, "bucket", bucketId(HIGHER_PRICE_INDEX))
+    assert.fieldEquals("Loan", id, "expiry", expiryOf(102).toString())
+    assert.fieldEquals("Loan", id, "inflatorAtDraw", "1")
+    assert.fieldEquals("Loan", id, "status", "Closed")
+    assert.fieldEquals("Pool", POOL.toHexString(), "loansCount", "0")
+    assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "3")
+  })
+
+  test("lender claims have their own cutoff, inflator and last successful block", () => {
+    openLoan1()
+    const id = loanEntityId(POOL, LOAN_1)
+    if (deployment().version != MULTI_TERM) {
+      assert.assertTrue(storedLoan(id).lenderClaim === null)
+      return
+    }
+    const pool = POOL.toHexString()
+    const key = F(LOAN_1.toHexString())
+    const inflator = U(wadOf("1.02").toString())
+    const snapshot = new PoolSnapshot()
+    snapshot.debt = wad(1020)
+    snapshot.t0debt = wad(1000)
+    snapshot.inflator = wadOf("1.02")
+    mockPoolSnapshot(deployment().poolInfoUtilsMulticall, POOL, snapshot)
+    returns(pool, "loanStop", "loanStop(bytes32):(uint256,uint256)", [key], [
+      U(wadOf("1.01").toString()), U(wadOf("0.001").toString())
+    ])
+    returns(pool, "loanClaim", "loanClaim(bytes32,uint256):(uint256)", [key, inflator], [U(wadOf("1009.6").toString())])
+    handleDrawDebt(createDrawDebtEvent(POOL, 102, 0, BORROWER, LOAN_1, INDEX, wad(0), wad(1)))
+    assert.fieldEquals("Loan", id, "stopInflator", "1.01")
+    assert.fieldEquals("Loan", id, "skipped", "0.001")
+    assert.fieldEquals("Loan", id, "lenderClaim", "1009.6")
+    assert.fieldEquals("Loan", id, "claimInflator", "1.02")
+    assert.fieldEquals("Loan", id, "claimAtBlockNumber", "102")
+
+    reverts(pool, "loanClaim", "loanClaim(bytes32,uint256):(uint256)", [key, inflator])
+    handleDrawDebt(createDrawDebtEvent(POOL, 103, 0, BORROWER, LOAN_1, INDEX, wad(0), wad(1)))
+    assert.fieldEquals("Loan", id, "updatedAtBlockNumber", "103")
+    assert.fieldEquals("Loan", id, "claimAtBlockNumber", "102")
+    assert.fieldEquals("Loan", id, "lenderClaim", "1009.6")
+  })
+
+  test("legacy improveLoan opens a new loan and closes its predecessor", () => {
     openLoan1()
 
     mockPoolDebt(wad(1000))
@@ -527,6 +656,49 @@ describe("ERC20Pool loan events", () => {
     assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "2")
     assert.fieldEquals("Account", BORROWER.toHexString(), "txCount", "2")
     assert.notInStore("Account", KEEPER.toHexString())
+  })
+
+  test("a batch closes loans before sweeps and credits each borrower and bucket once", () => {
+    openLoan1()
+    const other = testAddress(0xb003)
+    const second = loanId(other, 2)
+    mockPoolDebt(wad(1000))
+    mockBucketDebt(HIGHER_PRICE_INDEX, wad(1000), wad(0))
+    mockBucketDebt(INDEX, wad(0), wad(0))
+    mockLoan(POOL, LOAN_1, BORROWER, liveLoan(wad(1000), wad(20), wadOf("52.5"), HIGHER_PRICE_INDEX, 102))
+    handleMoveLoan(createMoveLoanEvent(POOL, 102, 0, BORROWER, LOAN_1, LOAN_1, INDEX, HIGHER_PRICE_INDEX, wad(1000), wad(20)))
+    handleImproveLoan(createImproveLoanEvent(POOL, 102, 1, KEEPER, LOAN_1, LOAN_1))
+    mockPoolDebt(wad(2000))
+    mockBucketDebt(INDEX, wad(1000), wad(0))
+    mockBucketDebt(HIGHER_PRICE_INDEX, wad(1000), wad(0))
+    mockLoan(POOL, second, other, liveLoan(wad(1000), wad(20), wadOf("52.5"), INDEX, 103))
+    handleDrawDebt(createDrawDebtEvent(POOL, 103, 0, other, second, INDEX, wad(1000), wad(20)))
+
+    mockPoolDebt(wad(0))
+    mockBucketDebt(INDEX, wad(0), wad(10))
+    mockBucketDebt(HIGHER_PRICE_INDEX, wad(0), wad(0))
+    mockDeletedLoan(POOL, LOAN_1)
+    mockLoan(POOL, second, other, liveLoan(wad(0), wad(9), wad(0), INDEX, 103))
+    handleLoanClosed(createLoanClosedEvent(POOL, 104, 0, BORROWER, LOAN_1, true))
+    handleLoanClosed(createLoanClosedEvent(POOL, 104, 1, other, second, false))
+    handleExitRemainderToSurplus(createExitRemainderToSurplusEvent(POOL, 104, 2, HIGHER_PRICE_INDEX, wad(0), wad(19)))
+    assert.fieldEquals("Pool", POOL.toHexString(), "lenderCollateralWad", wad(-19).toString())
+    const firstCall = createLoanCalledEvent(POOL, 104, 3, LOAN_1, KEEPER, wad(2000), wad(19), wadOf("0.4"), wadOf("0.6"))
+    const secondCall = createLoanCalledEvent(POOL, 104, 4, second, KEEPER, wad(1010), wad(10), wadOf("0.3"), wadOf("0.7"))
+    handleLoanCalled(firstCall)
+    handleLoanCalled(secondCall)
+    assert.fieldEquals("LoanCalled", eventEntityId(firstCall), "bucket", bucketId(HIGHER_PRICE_INDEX))
+    assert.fieldEquals("LoanCalled", eventEntityId(secondCall), "bucket", bucketId(INDEX))
+    assert.fieldEquals("LoanCalled", eventEntityId(firstCall), "callerCollateral", "0.4")
+    assert.fieldEquals("LoanCalled", eventEntityId(firstCall), "surplusCollateral", "0.6")
+    assert.fieldEquals("Loan", loanEntityId(POOL, second), "status", "DebtFree")
+    assert.fieldEquals("Loan", loanEntityId(POOL, second), "collateralPledged", "9")
+    assert.fieldEquals("Pool", POOL.toHexString(), "pledgedCollateralWad", wad(9).toString())
+    assert.fieldEquals("Pool", POOL.toHexString(), "lenderCollateralWad", wad(10).toString())
+    assert.fieldEquals("Pool", POOL.toHexString(), "loansCount", "0")
+    assert.fieldEquals("Pool", POOL.toHexString(), "txCount", "5")
+    assert.fieldEquals("Account", BORROWER.toHexString(), "txCount", "3")
+    assert.fieldEquals("Account", other.toHexString(), "txCount", "2")
   })
 
   test("callLoan: LoanClosed, then LoanCalled, leaving the borrower's remainder on the loan", () => {
@@ -633,7 +805,7 @@ describe("ERC20Pool loan events", () => {
     clearStore()
     mockPoolSnapshotReverts(deployment().poolInfoUtilsMulticall, POOL)
     mockPoolT0Debt(POOL, wad(0))
-    handlePoolCreated(createPoolCreatedEvent(deployment().factory, POOL, COLLATERAL, QUOTE, CREATED_AT, 0))
+    dispatchPoolCreated(createPoolCreatedEvent(deployment().factory, POOL, COLLATERAL, QUOTE, CREATED_AT, 0))
     mockBucketInfoReverts(deployment().poolInfoUtils, POOL, INDEX, wad(0))
     mockDeletedLoan(POOL, LOAN_1)
     handleDrawDebt(createDrawDebtEvent(POOL, 101, 0, BORROWER, LOAN_1, INDEX, wad(1000), wad(20)))

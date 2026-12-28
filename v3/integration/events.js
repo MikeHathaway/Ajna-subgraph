@@ -4,18 +4,38 @@
 // puts together for a real network.
 const { interfaceOf, loadAbi, plain } = require("./chain")
 
-const SOURCES = {
-  factory: { abi: "ERC20PoolFactory" },
-  pool: { abi: "ERC20Pool" },
-  legacyPool: { abi: "da4d2560/ERC20Pool" },
-  manager: { abi: "PositionManager" }
-}
-for (const source of Object.values(SOURCES)) {
-  source.iface = interfaceOf(source.abi)
-  source.events = {}
-  for (const entry of loadAbi(source.abi)) {
-    if (entry.type === "event") source.events[source.iface.getEventTopic(entry.name)] = entry
+// November shares December's single-term factory and LP reader shapes. Its own pool
+// ABI is still required for MarkQuoteForWithdrawal. Select by deployment, never by order.
+function source(abi) {
+  const iface = interfaceOf(abi)
+  const events = {}
+  for (const entry of loadAbi(abi)) {
+    if (entry.type === "event") events[iface.getEventTopic(entry.name)] = entry
   }
+  return { abi, iface, events }
+}
+
+function generation(prefix) {
+  return {
+    factory: source(prefix + "ERC20PoolFactory"),
+    pool: source(prefix + "ERC20Pool"),
+    manager: source(prefix + "PositionManager"),
+    info: source(prefix + "PoolInfoUtils"),
+    multicall: source(prefix + "PoolInfoUtilsMulticall")
+  }
+}
+
+const december = generation("e7661ccc/")
+const versions = new Map([
+  ["da4d2560", { ...december, pool: source("da4d2560/ERC20Pool") }],
+  ["e7661ccc", december],
+  ["c31e2286", generation("")]
+])
+
+function sourcesFor(deployment) {
+  const sources = versions.get(deployment.poolVersion)
+  if (!sources) throw new Error(`unsupported poolVersion: ${deployment.poolVersion}`)
+  return sources
 }
 
 // Select factories already deployed at the indexed block. An unused factory returns an empty pool list.
@@ -31,7 +51,7 @@ async function networkScenario(chain, config, headBlock) {
     }))
   const pools = {}
   for (const deployment of deployments) {
-    const [deployed] = await chain.call({ address: deployment.factory.address, iface: SOURCES.factory.iface }, "getDeployedPoolsList", [], headBlock)
+    const [deployed] = await chain.call({ address: deployment.factory.address, iface: sourcesFor(deployment).factory.iface }, "getDeployedPoolsList", [], headBlock)
     for (const pool of deployed) pools[pool.toLowerCase()] = pool.toLowerCase()
   }
   const startBlock = Math.min(headBlock + 1, ...deployments.map((entry) => entry.factory.startBlock))
@@ -52,6 +72,7 @@ async function decodedEvents(chain, scenario) {
   // in ranges a public endpoint accepts
   const logs = []
   const step = Number(process.env.LOG_RANGE || 5000)
+  if (!Number.isSafeInteger(step) || step <= 0) throw new Error("LOG_RANGE must be a positive integer")
   for (let from = scenario.startBlock || 0; from <= scenario.headBlock; from += step) {
     logs.push(...(await chain.logs(Object.keys(emitters), from, Math.min(from + step - 1, scenario.headBlock))))
   }
@@ -60,13 +81,12 @@ async function decodedEvents(chain, scenario) {
   return logs.map((entry) => {
     const address = entry.address.toLowerCase()
     const emitter = emitters[address]
-    // Both factories emit PoolCreated before the new pool emits its first event.
+    // All factories emit PoolCreated before the new pool emits its first event.
     if (emitter.kind === "pool" && emitter.deployment === undefined) {
       throw new Error(`pool ${address} emitted a log before its factory's PoolCreated in the selected block range`)
     }
     const deployment = scenario.deployments[emitter.deployment]
-    const legacy = emitter.kind === "pool" && deployment.poolVersion !== "current"
-    const source = legacy ? SOURCES.legacyPool : SOURCES[emitter.kind]
+    const source = sourcesFor(deployment)[emitter.kind]
     const event = source.events[entry.topics[0]]
     if (!event) throw new Error(`${address} emitted an event its ABI does not list, in block ${Number(entry.blockNumber)}`)
     const values = source.iface.parseLog(entry).args
@@ -89,4 +109,4 @@ async function decodedEvents(chain, scenario) {
   })
 }
 
-module.exports = { decodedEvents, networkScenario }
+module.exports = { decodedEvents, networkScenario, sourcesFor }

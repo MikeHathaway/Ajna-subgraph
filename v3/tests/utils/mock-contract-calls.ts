@@ -172,6 +172,8 @@ export function mockPoolSnapshotReverts(multicall: Address, pool: Address): void
 /*** Buckets, lends  ***/
 /***********************/
 
+const TEST_INFLATORS = [ONE_WAD_BI, BigInt.fromString("1020000000000000000")]
+
 export class BucketState {
   price: BigInt = ONE_WAD_BI
   deposit: BigInt = ZERO_BI
@@ -182,6 +184,11 @@ export class BucketState {
 }
 
 export function mockBucketInfo(poolInfoUtils: Address, pool: Address, index: i32, bucket: BucketState): void {
+  for (let i = 0; i < TEST_INFLATORS.length; i++) {
+    createMockedFunction(pool, "bucketDepositAt", "bucketDepositAt(uint256,uint256):(uint256,uint256,uint256,uint256)")
+      .withArgs([indexValue(index), uintValue(TEST_INFLATORS[i])])
+      .returns([uintValue(bucket.lp), uintValue(bucket.collateral), uintValue(bucket.deposit), uintValue(bucket.t0debt)])
+  }
   createMockedFunction(poolInfoUtils, "bucketInfo", BUCKET_INFO_SIGNATURE)
     .withArgs([ethereum.Value.fromAddress(pool), indexValue(index)])
     .returns([
@@ -240,6 +247,12 @@ export function mockPoolBucketBalances(pool: Address, index: i32, lp: BigInt, co
     .returns([uintValue(rate)])
 }
 
+export function mockPoolBucketBalancesRevert(pool: Address, index: i32): void {
+  createMockedFunction(pool, "bucketInfo", "bucketInfo(uint256):(uint256,uint256,uint256)")
+    .withArgs([indexValue(index)])
+    .reverts()
+}
+
 export function mockPoolBucketRateReverts(pool: Address, index: i32): void {
   createMockedFunction(pool, "bucketExchangeRate", "bucketExchangeRate(uint256):(uint256)")
     .withArgs([indexValue(index)])
@@ -266,6 +279,9 @@ function mockLenderPositionReverts(poolInfoUtils: Address, pool: Address, index:
 }
 
 function mockLenderInfo(pool: Address, index: i32, lender: Address, lp: BigInt, depositTime: BigInt): void {
+  createMockedFunction(pool, "lenderInfo", "lenderInfo(uint256,address):(uint256)")
+    .withArgs([indexValue(index), ethereum.Value.fromAddress(lender)])
+    .returns([uintValue(lp)])
   createMockedFunction(pool, "lenderInfo", LENDER_INFO_SIGNATURE)
     .withArgs([indexValue(index), ethereum.Value.fromAddress(lender)])
     .returns([uintValue(lp), uintValue(depositTime)])
@@ -390,6 +406,14 @@ export class LoanState {
 const LOAN_DETAILS_SIGNATURE = "loanDetails(bytes32):(address,uint256,uint256,uint256,uint256,uint256,uint256)"
 
 export function mockLoan(pool: Address, loanId: Bytes, borrower: Address, state: LoanState): void {
+  createMockedFunction(pool, "loanStop", "loanStop(bytes32):(uint256,uint256)")
+    .withArgs([ethereum.Value.fromFixedBytes(loanId)])
+    .returns([uintValue(ONE_WAD_BI.times(BigInt.fromI32(2))), uintValue(ZERO_BI)])
+  for (let i = 0; i < TEST_INFLATORS.length; i++) {
+    createMockedFunction(pool, "loanClaim", "loanClaim(bytes32,uint256):(uint256)")
+      .withArgs([ethereum.Value.fromFixedBytes(loanId), uintValue(TEST_INFLATORS[i])])
+      .returns([uintValue(state.t0Debt)])
+  }
   createMockedFunction(pool, "loanDetails", LOAN_DETAILS_SIGNATURE)
     .withArgs([ethereum.Value.fromFixedBytes(loanId)])
     .returns([

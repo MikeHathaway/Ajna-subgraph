@@ -3,7 +3,7 @@ import { Address, BigInt, ethereum, store } from "@graphprotocol/graph-ts"
 import { Bucket, ExitQueuePlace, Pool } from "../../../generated/schema"
 
 import { ensureAccount } from "../account"
-import { ZERO_BI } from "../constants"
+import { ONE_BI, ZERO_BI } from "../constants"
 import { wadToDecimal } from "../convert"
 import { getLendId } from "./lend"
 
@@ -13,9 +13,8 @@ import { getLendId } from "./lend"
 // claim from escrow depends on whether the lender was marked when it happened, which a read of
 // end-of-block state cannot tell: a lender can mark and claim everything within one block.
 //
-// A place is tracked in the pool's exact integer amounts (queueStartWad, lpbWad). Whether it has
-// ended decides how the lender's later removals are treated, and BigDecimal keeps 34 significant
-// digits, so a very large place would not subtract back to exactly zero.
+// Keep the queue, escrow and claims in integer WAD. BigDecimal can lose a one-wei
+// change once a cumulative total reaches 34 significant digits.
 //
 // Callers save the bucket.
 
@@ -60,53 +59,70 @@ export function openExitQueuePlace(
   place.queueStart = wadToDecimal(queueStart)
   place.lpbWad = lp
   place.lpb = wadToDecimal(lp)
+  place.claimedQuoteWad = ZERO_BI
+  place.claimedCollateralWad = ZERO_BI
   place.markedAtBlockNumber = block.number
   place.markedAtTimestamp = block.timestamp
   place.save()
 
+  bucket.markedLenders = bucket.markedLenders.plus(ONE_BI)
   advanceQueueTail(bucket, queueStart.plus(lp))
 }
 
-// ExitQueueFunded: the queue's head moved, and what paid for the LP it passed joined the escrow.
+// Funding adds to the cumulative per-token checkpoints as well as escrow.
+// Claims and residual sweeps reduce only escrow.
 export function fundExitQueue(bucket: Bucket, quote: BigInt, collateral: BigInt, queueHead: BigInt): void {
   advanceQueueHead(bucket, queueHead)
-  bucket.escrowQuote = bucket.escrowQuote.plus(wadToDecimal(quote))
-  bucket.escrowCollateral = bucket.escrowCollateral.plus(wadToDecimal(collateral))
+  bucket.fundedQuoteWad = bucket.fundedQuoteWad.plus(quote)
+  bucket.fundedCollateralWad = bucket.fundedCollateralWad.plus(collateral)
+  bucket.escrowQuoteWad = bucket.escrowQuoteWad.plus(quote)
+  bucket.escrowCollateralWad = bucket.escrowCollateralWad.plus(collateral)
+  bucket.escrowQuote = wadToDecimal(bucket.escrowQuoteWad)
+  bucket.escrowCollateral = wadToDecimal(bucket.escrowCollateralWad)
 }
 
-// A removal by a lender with a place is a claim: the LP redeemed comes off the front of the
-// place, which ends when none is left. Returns false, changing nothing, if the lender has no place.
-function claimFromPlace(bucket: Bucket, lender: Address, lpRedeemed: BigInt): boolean {
-  const place = loadPlace(bucket, lender)
-  if (place == null) return false
-
-  place.queueStartWad = place.queueStartWad.plus(lpRedeemed)
-  place.lpbWad = place.lpbWad.minus(lpRedeemed)
-  if (place.lpbWad.gt(ZERO_BI)) {
-    place.queueStart = wadToDecimal(place.queueStartWad)
-    place.lpb = wadToDecimal(place.lpbWad)
-    place.save()
-  } else {
-    store.remove("ExitQueuePlace", place.id.toHexString())
-  }
-  return true
+export function debitExitEscrow(bucket: Bucket, quote: BigInt, collateral: BigInt): void {
+  bucket.escrowQuoteWad = bucket.escrowQuoteWad.minus(quote)
+  bucket.escrowCollateralWad = bucket.escrowCollateralWad.minus(collateral)
+  bucket.escrowQuote = wadToDecimal(bucket.escrowQuoteWad)
+  bucket.escrowCollateral = wadToDecimal(bucket.escrowCollateralWad)
 }
 
-// RemoveQuoteToken. Returns whether it was a claim of quote from the bucket's escrow.
-export function claimQuoteFromExitQueue(bucket: Bucket, lender: Address, amount: BigInt, lpRedeemed: BigInt): boolean {
-  if (!claimFromPlace(bucket, lender, lpRedeemed)) return false
-  bucket.escrowQuote = bucket.escrowQuote.minus(wadToDecimal(amount))
-  return true
+// Called after the last claim or a forfeiture. Any tail released by forfeitExit
+// already advanced the bucket head in ExitQueueFunded.
+export function closeExitQueuePlace(bucket: Bucket, lender: Address): void {
+  store.remove("ExitQueuePlace", getLendId(bucket.id, lender).toHexString())
+  bucket.markedLenders = bucket.markedLenders.minus(ONE_BI)
 }
 
-// RemoveCollateral. Returns whether it was a claim of collateral from the bucket's escrow.
-export function claimCollateralFromExitQueue(
+// The presence of a place at this log distinguishes a claim from an ordinary
+// withdrawal. A partial payout debits just one asset and may burn no LP.
+export function claimFromExitQueue(
   bucket: Bucket,
   lender: Address,
-  amount: BigInt,
+  quote: BigInt,
+  collateral: BigInt,
   lpRedeemed: BigInt
 ): boolean {
-  if (!claimFromPlace(bucket, lender, lpRedeemed)) return false
-  bucket.escrowCollateral = bucket.escrowCollateral.minus(wadToDecimal(amount))
+  const place = loadPlace(bucket, lender)
+  if (place == null) return false
+  debitExitEscrow(bucket, quote, collateral)
+
+  if (lpRedeemed.equals(place.lpbWad)) {
+    closeExitQueuePlace(bucket, lender)
+    return true
+  }
+  if (lpRedeemed.isZero()) {
+    place.claimedQuoteWad = place.claimedQuoteWad.plus(quote)
+    place.claimedCollateralWad = place.claimedCollateralWad.plus(collateral)
+  } else {
+    place.queueStartWad = place.queueStartWad.plus(lpRedeemed)
+    place.lpbWad = place.lpbWad.minus(lpRedeemed)
+    place.queueStart = wadToDecimal(place.queueStartWad)
+    place.lpb = wadToDecimal(place.lpbWad)
+    place.claimedQuoteWad = ZERO_BI
+    place.claimedCollateralWad = ZERO_BI
+  }
+  place.save()
   return true
 }

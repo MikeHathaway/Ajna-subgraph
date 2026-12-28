@@ -121,11 +121,6 @@
         "name": "lps_",
         "type": "uint256[]",
         "internalType": "uint256[]"
-      },
-      {
-        "name": "depositTimes_",
-        "type": "uint256[]",
-        "internalType": "uint256[]"
       }
     ],
     "stateMutability": "view"
@@ -208,11 +203,6 @@
       }
     ],
     "outputs": [
-      {
-        "name": "",
-        "type": "uint256",
-        "internalType": "uint256"
-      },
       {
         "name": "",
         "type": "uint256",

@@ -224,5 +224,10 @@
       }
     ],
     "stateMutability": "view"
+  },
+  {
+    "type": "error",
+    "name": "DeployWithZeroAddress",
+    "inputs": []
   }
 ]

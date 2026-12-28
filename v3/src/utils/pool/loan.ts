@@ -6,6 +6,7 @@ import { ERC20Pool } from "../../../generated/templates/ERC20Pool/ERC20Pool"
 import { ensureAccount } from "../account"
 import { ONE_BI, ZERO_BD, ZERO_BI } from "../constants"
 import { wadToDecimal } from "../convert"
+import { MULTI_TERM, poolDeployment } from "../deployments"
 
 // values of the LoanStatus enum
 export const LOAN_ACTIVE = "Active"
@@ -48,7 +49,7 @@ export function createLoan(pool: Pool, loanId: Bytes, bucket: Bucket, block: eth
   loan.t0debt = ZERO_BD
   loan.t0Tp = ZERO_BD
   loan.thresholdPrice = ZERO_BD
-  // The opening block and factory term determine expiry. Only a live loanDetails read
+  // The opening block and pool term determine expiry. Only a live loanDetails read
   // supplies inflatorAtDraw. When the loan is deleted in this block it stays null.
   loan.expiry = block.timestamp.plus(pool.loanTerm)
 
@@ -95,13 +96,36 @@ export function refreshLoan(pool: Pool, loan: Loan, block: ethereum.Block): void
   loan.t0Tp = wadToDecimal(details.value3)
   // Every loan action checkpoints interest, including the decision to keep the
   // stored inflator if accrual failed. The pool exposes that value without a reader.
-  let inflator = pool.inflator
-  if (!details.value3.isZero() && !pool.updatedAtBlockNumber.equals(block.number)) {
-    inflator = wadToDecimal(contract.inflatorInfo().value0)
+  let inflator = pool.inflatorWad
+  if (status == LOAN_ACTIVE && !pool.updatedAtBlockNumber.equals(block.number)) {
+    inflator = contract.inflatorInfo().value0
   }
-  loan.thresholdPrice = loan.t0Tp.times(inflator)
+  loan.thresholdPrice = loan.t0Tp.times(wadToDecimal(inflator))
+  if (poolDeployment(pool).version == MULTI_TERM) {
+    // Borrower debt continues to accrue past the lender cutoff. Keep the whole
+    // claim snapshot together if a projection fails, including its as-of block.
+    if (status == LOAN_ACTIVE) {
+      const stop = contract.try_loanStop(loan.loanId)
+      const claim = contract.try_loanClaim(loan.loanId, inflator)
+      if (!stop.reverted && !claim.reverted) {
+        loan.stopInflator = wadToDecimal(stop.value.value0)
+        loan.skipped = wadToDecimal(stop.value.value1)
+        loan.lenderClaim = wadToDecimal(claim.value)
+        loan.claimInflator = wadToDecimal(inflator)
+        loan.claimAtBlockNumber = block.number
+      }
+    } else {
+      // loanStop and loanClaim are zero without debt, even if collateral remains.
+      loan.stopInflator = ZERO_BD
+      loan.skipped = ZERO_BD
+      loan.lenderClaim = ZERO_BD
+      loan.claimInflator = null
+      loan.claimAtBlockNumber = block.number
+    }
+  }
   if (status != LOAN_CLOSED) {
-    // neither changes during a loan's life
+    // An in-place improvement rebooks the same id with a new expiry and inflator.
+    // Its bucket follows MoveLoan in log order, including when deleted in this block.
     loan.expiry = details.value5
     loan.inflatorAtDraw = wadToDecimal(details.value6)
   } else if (loan.closedAtBlockNumber === null) {

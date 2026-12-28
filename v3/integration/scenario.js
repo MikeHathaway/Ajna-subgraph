@@ -129,12 +129,12 @@ async function main() {
   const d30 = { description: "30-day loan term" }
   d30.info = await chain.deploy(deployer, built.info, [], libraries)
   d30.multicall = await chain.deploy(deployer, built.multicall, [d30.info.address])
-  d30.factory = await chain.deploy(deployer, built.factory, [ajna.address, 30 * DAYS], libraries)
+  d30.factory = await chain.deploy(deployer, built.factory, [ajna.address], libraries)
   d30.manager = await chain.deploy(deployer, built.manager, [d30.factory.address], libraries)
   info = { address: d30.info.address, iface: INFO }
 
-  async function deployPool(deployment, collateralToken, quoteToken, rateAtTarget = FIVE_PERCENT) {
-    const args = [collateralToken.address, quoteToken.address, rateAtTarget]
+  async function deployPool(deployment, collateralToken, quoteToken, rateAtTarget = FIVE_PERCENT, days = 30) {
+    const args = [collateralToken.address, quoteToken.address, days * DAYS, rateAtTarget]
     const { returned } = await send(deployer, { address: deployment.factory.address, iface: FACTORY }, "deployPool", args)
     return returned[0].toLowerCase()
   }
@@ -148,8 +148,8 @@ async function main() {
   // bucket it cannot read yet. lenderA comes back to the pool later. lenderB never does: no later
   // event names them there, so their Lend has to come from what the pool itself holds.
   const d7 = { description: "7-day loan term, readers deployed after the first deposit" }
-  d7.factory = await chain.deploy(deployer, built.factory, [ajna.address, 7 * DAYS], libraries)
-  const P3 = await deployPool(d7, coll, quote) // the same pair as P1, under another factory
+  d7.factory = await chain.deploy(deployer, built.factory, [ajna.address], libraries)
+  const P3 = await deployPool(d7, coll, quote, FIVE_PERCENT, 7) // the same pair as P1, under another factory
   await fund(lenderA, quote, 1_000_000, P3)
   await send(lenderA, pool(P3), "addQuoteToken", [wad(1000), I2, NO_EXPIRY])
   await fund(lenderB, quote, 1_000_000, P3)
@@ -266,7 +266,7 @@ async function main() {
     loans.movedTo = (await send(borrowerA, pool(P1), "moveLoan", args)).returned[0]
   }
   // Renew a whole loan in its original bucket; its successor receives a new id and expiry.
-  loans.renewed = (await send(borrowerA, pool(P1), "renewLoan", [borrowerA, loans.movedTo])).returned[0]
+  loans.renewed = (await send(borrowerA, pool(P1), "renewLoan", [borrowerA, loans.movedTo, I1, 0n])).returned[0]
   // collateral alone moved between two of the borrower's loans
   await send(borrowerA, pool(P1), "moveLoan", [borrowerA, loans.roomy, loans.redrawn, ANY_BUCKET, 0n, wad("0.1")])
   // anyone can move a loan to a bucket with a higher price
@@ -444,32 +444,49 @@ async function main() {
   await send(lenderA, pool(P1), "markForWithdrawal", [lenderA, I4 + 2n])
   await send(lenderB, pool(P1), "markForWithdrawal", [lenderB, I4 + 2n])
 
-  // Follow a lender through a loss on a called loan and withdrawal of the last
-  // assets. The pool forfeits the residual LP when that bucket empties.
-  log("bucket bankruptcy")
-  const P4 = await deployPool(d30, coll, quote18, wad(2))
-  await fund(lenderA, quote18, 100_000, P4)
-  await fund(borrowerA, coll, 2_000_000, P4)
-  await send(lenderA, pool(P4), "addQuoteToken", [wad(20_000), I1, NO_EXPIRY])
+  // The same pair as P1 at another term, under the very same factory.
+  log("7-day pool, capped renewal and cross-bucket batch")
+  const P4 = await deployPool(d30, coll, quote, FIVE_PERCENT, 7)
+  for (const lender of [lenderA, lenderB, borrowerA]) await fund(lender, quote, 100_000, P4)
+  await fund(borrowerA, coll, 100_000, P4)
+  await send(lenderA, pool(P4), "addQuoteToken", [wad(500), I1, NO_EXPIRY])
+  await send(lenderB, pool(P4), "addQuoteToken", [wad(500), I1, NO_EXPIRY])
   await send(lenderA, pool(P4), "addQuoteToken", [wad(2000), I2, NO_EXPIRY])
   await chain.advance(30 * MINUTES)
-  await draw(borrowerA, borrowerA, P4, wad(19_900), I1, wad(1_000_000))
-  const called = await draw(borrowerA, borrowerA, P4, wad(1000), I2, wad(1051))
-  for (let day = 0; day < 16; day++) {
-    await chain.advance(DAYS)
-    await send(keeper, pool(P4), "updateInterest", [])
+  const source = await draw(borrowerA, borrowerA, P4, wad(900), I1, wad(2000))
+  const otherLoan = await draw(borrowerA, borrowerA, P4, wad(500), I2, wad(1500))
+  await send(lenderA, pool(P4), "markForWithdrawal", [lenderA, I1])
+  const [renewed, , repaid] = (await send(borrowerA, pool(P4), "renewLoan", [borrowerA, source, I1, wad(900)])).returned
+  if (repaid === 0n) throw new Error("renewal did not fund the marked lender")
+  await chain.advance(8 * DAYS)
+  await send(keeper, pool(P4), "callLoans", [[renewed, otherLoan]])
+
+  // ERC20PoolForfeitExit._calledWithTwoMarks. One raw unit of 8-decimal collateral
+  // is divided across two places. Neither holder can claim that unit on their own.
+  log("partial claims, two forfeitures and final escrow sweep")
+  const P5 = await deployPool(d7, coll8, quote18)
+  const coarse = 1987n
+  for (const [lender, amount] of [[lenderA, wad(6000)], [lenderB, wad(4000)], [keeper, wad(5000)], [borrowerA, 10n ** 11n]]) {
+    await fund(lender, quote18, 10000, P5)
+    await send(lender, pool(P5), "addQuoteToken", [amount, coarse, NO_EXPIRY])
   }
-  const [inflator] = await chain.call(pool(P4), "inflatorInfo")
-  const [t0Debt] = await chain.call(pool(P4), "bucketT0Debt", [I2])
-  const [, , deposit] = await chain.call(pool(P4), "bucketInfo", [I2])
-  const unused = deposit - (t0Debt * inflator + wad("0.5")) / wad(1)
-  await send(lenderA, pool(P4), "removeQuoteToken", [unused, I2])
-  await send(keeper, pool(P4), "callLoan", [called])
-  await send(lenderA, pool(P4), "removeQuoteToken", [MAX, I2])
-  await send(lenderA, pool(P4), "removeCollateral", [MAX, I2])
+  await fund(borrowerA, coll8, 10, P5)
+  await chain.advance(30 * MINUTES)
+  const coarseLoan = await draw(borrowerA, borrowerA, P5, wad(15000) + 10n ** 11n, coarse, wad(1))
+  await chain.advance(32 * DAYS)
+  for (const lender of [lenderA, lenderB]) await send(lender, pool(P5), "markForWithdrawal", [lender, coarse])
+  await send(keeper, pool(P5), "callLoan", [coarseLoan])
+  for (const lender of [lenderA, lenderB]) {
+    const [units] = await chain.call(pool(P5), "previewExitClaim", [lender, coarse, MAX, true])
+    await send(lender, pool(P5), "removeCollateral", [units, coarse])
+  }
+  for (const lender of [lenderA, lenderB]) {
+    const [, cap] = await chain.call(pool(P5), "previewForfeitExit", [lender, coarse])
+    await send(lender, pool(P5), "forfeitExit", [coarse, cap])
+  }
 
   // Two NFTs hold the manager's LP in the same bucket. Only the buyer's NFT moves;
-  // the untouched NFT must keep both its LP balance and its deposit timestamp.
+  // the untouched NFT must keep its LP balance.
   const shared = I4 + 10n
   await fund(positionBuyer, quote, 1000, P1)
   await send(positionBuyer, pool(P1), "addQuoteToken", [wad(200), shared, NO_EXPIRY])
@@ -480,10 +497,10 @@ async function main() {
   await send(positionOwner, pool(P1), "increaseLPAllowance", [manager30.address, [shared], [MAX]])
   await send(positionOwner, manager30, "memorializePositions", [P1, positions.sibling, [shared]])
   const sibling = () => chain.call(manager30, "getPositionInfo", [positions.sibling, shared])
-  const [beforeLp, beforeTime] = await sibling()
+  const [beforeLp] = await sibling()
   await send(positionBuyer, manager30, "moveLiquidity", [P1, positions.kept, shared, shared + 1n, NO_EXPIRY])
-  const [afterLp, afterTime] = await sibling()
-  if (beforeLp === 0n || afterLp !== beforeLp || afterTime !== beforeTime) {
+  const [afterLp] = await sibling()
+  if (beforeLp === 0n || afterLp !== beforeLp) {
     throw new Error("moving one NFT changed its sibling's deposit")
   }
 
@@ -520,7 +537,7 @@ async function main() {
   const head = await chain.blockNumber()
   const deployments = [d30, d7].map((deployment) => ({
     description: deployment.description,
-    poolVersion: "current",
+    poolVersion: "c31e2286",
     factory: { address: deployment.factory.address, startBlock: deployment.factory.block },
     positionManager: { address: deployment.manager.address, startBlock: deployment.manager.block },
     poolInfoUtils: deployment.info.address,
@@ -530,7 +547,7 @@ async function main() {
   // every event the subgraph has a handler for must have been emitted
   const sources = [
     { abi: "ERC20PoolFactory", addresses: [d30.factory.address, d7.factory.address] },
-    { abi: "ERC20Pool", addresses: [P1, P2, P3, P4] },
+    { abi: "ERC20Pool", addresses: [P1, P2, P3, P4, P5] },
     { abi: "PositionManager", addresses: [d30.manager.address, d7.manager.address] }
   ]
   const counts = {}
@@ -559,7 +576,7 @@ async function main() {
     headBlock: head,
     deployments,
     tokens: { ajna: ajna.address, coll: coll.address, quote: quote.address, coll8: coll8.address, quote18: quote18.address },
-    pools: { P1, P2, P3, P4 },
+    pools: { P1, P2, P3, P4, P5 },
     accounts: { deployer, lenderA, lenderB, borrowerA, borrowerB, keeper, delegate, positionOwner, positionBuyer, other },
     buckets: [I1, I2, I3, I4].map(Number),
     loans,

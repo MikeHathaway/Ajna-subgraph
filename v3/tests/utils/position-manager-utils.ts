@@ -166,6 +166,12 @@ export function createApprovalForAllEvent(
 // What the manager's getPositionInfo returns for a position in one bucket: its LP there, a WAD,
 // and the deposit time recorded for it.
 export function mockPositionInfo(manager: Address, tokenId: i32, index: i32, lp: BigInt, depositTime: BigInt): void {
+  createMockedFunction(manager, "getPositionInfo", "getPositionInfo(uint256,uint256):(uint256)")
+    .withArgs([
+      ethereum.Value.fromUnsignedBigInt(BigInt.fromI32(tokenId)),
+      ethereum.Value.fromUnsignedBigInt(BigInt.fromI32(index))
+    ])
+    .returns([ethereum.Value.fromUnsignedBigInt(lp)])
   createMockedFunction(manager, "getPositionInfo", "getPositionInfo(uint256,uint256):(uint256,uint256)")
     .withArgs([
       ethereum.Value.fromUnsignedBigInt(BigInt.fromI32(tokenId)),

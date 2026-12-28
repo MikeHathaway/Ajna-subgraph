@@ -6,7 +6,7 @@ import { PoolInfoUtils } from "../../../generated/templates/ERC20Pool/PoolInfoUt
 
 import { ZERO_BD, ZERO_BI } from "../constants"
 import { wadToDecimal } from "../convert"
-import { poolDeployment } from "../deployments"
+import { MULTI_TERM, poolDeployment } from "../deployments"
 
 export function getBucketId(poolId: Bytes, index: i32): Bytes {
   return poolId.concat(Bytes.fromUTF8("#" + index.toString()))
@@ -62,6 +62,11 @@ export function updateBucket(pool: Pool, index: i32, block: ethereum.Block): Buc
     bucket.queueTail = ZERO_BD
     bucket.queueHeadWad = ZERO_BI
     bucket.queueTailWad = ZERO_BI
+    bucket.escrowQuoteWad = ZERO_BI
+    bucket.escrowCollateralWad = ZERO_BI
+    bucket.fundedQuoteWad = ZERO_BI
+    bucket.fundedCollateralWad = ZERO_BI
+    bucket.markedLenders = ZERO_BI
     bucket.escrowQuote = ZERO_BD
     bucket.escrowCollateral = ZERO_BD
   }
@@ -87,6 +92,18 @@ export function updateBucket(pool: Pool, index: i32, block: ethereum.Block): Buc
   }
 
   const bucketInfo = infoCall.value
+  bucket.priceWad = bucketInfo.getPrice_()
+  bucket.depositWad = bucketInfo.getQuoteTokens_()
+  bucket.collateralWad = bucketInfo.getCollateral_()
+  bucket.lpbWad = bucketInfo.getBucketLP_()
+  if (poolDeployment(pool).version == MULTI_TERM && pool.updatedAtBlockNumber.equals(block.number)) {
+    const projected = ERC20Pool.bind(poolAddress).try_bucketDepositAt(BigInt.fromI32(index), pool.inflatorWad)
+    if (!projected.reverted) {
+      bucket.projectedDeposit = wadToDecimal(projected.value.getDeposit_())
+      bucket.projectedLent = wadToDecimal(projected.value.getLent_())
+      bucket.projectedAtBlockNumber = block.number
+    }
+  }
   bucket.bucketPrice = wadToDecimal(bucketInfo.getPrice_())
   bucket.deposit = wadToDecimal(bucketInfo.getQuoteTokens_())
   bucket.collateral = wadToDecimal(bucketInfo.getCollateral_())

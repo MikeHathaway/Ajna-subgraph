@@ -13,6 +13,7 @@ import { testAddress } from "./utils/common"
 
 function assertSameDeployment(expected: Deployment, actual: Deployment | null): void {
   assert.assertNotNull(actual)
+  assert.stringEquals(expected.version, actual!.version)
   assert.addressEquals(expected.factory, actual!.factory)
   assert.addressEquals(expected.positionManager, actual!.positionManager)
   assert.addressEquals(expected.poolInfoUtils, actual!.poolInfoUtils)

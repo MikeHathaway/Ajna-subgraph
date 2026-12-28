@@ -53,6 +53,7 @@ check() {
 
 if [ "$CHECKOUT" = "--check" ]; then
   check abis "${CONTRACTS[@]}"
+  check abis/e7661ccc "${CONTRACTS[@]}"
   check abis/da4d2560 ERC20Pool
   exit 0
 fi
@@ -101,4 +102,5 @@ done
 mv "${staging}/lock.json" "$LOCK"
 
 check abis "${CONTRACTS[@]}"
+check abis/e7661ccc "${CONTRACTS[@]}"
 check abis/da4d2560 ERC20Pool
