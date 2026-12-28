@@ -15,6 +15,10 @@ test("routing and ABI names survive a reversed deployment order", () => {
   const template = fs.readFileSync(path.join(__dirname, "../templates/subgraph.yaml.mustache"), "utf8")
   const manifest = Mustache.render(template, view)
   checkManifest(manifest)
+  for (const name of ["ERC20PoolFactory", "ERC20Pool", "PositionManager"]) {
+    const dir = path.join(__dirname, "../abis/e7661ccc")
+    assert.deepEqual(fs.readFileSync(path.join(dir, name + "Old.json")), fs.readFileSync(path.join(dir, name + ".json")))
+  }
   const { dataSources, templates } = YAML.parse(manifest)
   for (const { poolVersion, factory, positionManager } of deployments) {
     const source = (contract) => dataSources.find((s) => s.source.address === contract.address)
